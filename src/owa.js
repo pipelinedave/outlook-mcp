@@ -306,6 +306,54 @@ export function recipientListContains(list, expected) {
   });
 }
 
+// P4/A1 (17.11.2026 / 23.11.2026): Gemeinsamer CC-Soll-Ist-Beweis für Drafts
+// (createDraft und replyDraft). Vergleicht angeforderte CC gegen die persistierten
+// Empfänger (to/cc) und berücksichtigt etwaige Reparaturversuche.
+export function evaluateDraftCcState({ requestedCc, recipients, repair = null, repairedRecipients = null } = {}) {
+  const ccStr = String(requestedCc || '').trim();
+  if (!ccStr) return null;
+
+  const recips = recipients || { to: [], cc: [] };
+  const inCc = recipientListContains(recips.cc, ccStr);
+  const inTo = recipientListContains(recips.to, ccStr);
+
+  if (inCc) {
+    return { ccPersisted: true, ccLocation: 'cc', recipients: recips };
+  }
+  if (inTo) {
+    return {
+      ccPersisted: false,
+      ccLocation: 'to',
+      recipients: recips,
+      ccNote: 'CC-Empfänger ist im Draft unter "An" statt "Cc" — Zustellung gesichert, Verteilung weicht vom Auftrag ab.'
+    };
+  }
+
+  if (repair) {
+    let ok = false;
+    let recips2 = recips;
+    let where = null;
+    if (repair.repaired) {
+      recips2 = repairedRecipients || recips;
+      if (recipientListContains(recips2.cc, ccStr)) { ok = true; where = 'cc'; }
+      else if (recipientListContains(recips2.to, ccStr)) { ok = true; where = 'to'; }
+    }
+    return {
+      ccPersisted: ok,
+      ...(where ? { ccLocation: where } : {}),
+      ccRepaired: Boolean(repair.repaired),
+      ...(repair.reason ? { ccRepairReason: repair.reason } : {}),
+      recipients: recips2
+    };
+  }
+
+  return {
+    ccPersisted: false,
+    ccRepaired: false,
+    recipients: recips
+  };
+}
+
 // Findet eine E-Mail-Adresse in freiem Suchtext (fuer den Sent-Enumeration-
 // Fallback: "Mail an uhk@example.de vom 12.10." -> "uhk@example.de").
 export function extractEmailLike(s) {
@@ -4646,6 +4694,22 @@ export class OwaClient {
       );
     }
 
+    // P4/A1 CC-BEFÜLLUNG IM COMPOSE (Drafts-Only):
+    // Der Compose-DeepLink (/mail/deeplink/compose?cc=...) ignoriert den &cc=-Parameter
+    // in OWA vollständig. Deshalb wird CC hier nach der Textübernahme (Reihenfolge nach
+    // 9a69e33 — CC zu früh => Editor-Detachment) und VOR dem Speichern direkt im offenen
+    // Compose eingetragen und als Chips aufgelöst (analog replyDraft).
+    let ccMergeResult = null;
+    if (ccStr) {
+      await this._populateComposeCc(activePage, ccStr);
+      await activePage.waitForTimeout(500);
+      const composeRecips = await this._extractRecipientsFromCompose(activePage);
+      ccMergeResult = {
+        mergedIntoCompose: recipientListContains(composeRecips.cc, ccStr) || recipientListContains(composeRecips.to, ccStr),
+        composeRecipients: composeRecips
+      };
+    }
+
     // Save draft
     await activePage.keyboard.press('Control+s');
     await activePage.waitForTimeout(3000);
@@ -4673,43 +4737,32 @@ export class OwaClient {
       signatureRealm: this.realm || undefined
     };
 
-    // P4 (Befund 15.10.2026): CC via &cc=DeepLink wird von OWA teils NICHT
+    // P4/A1 (Befund 15.10.2026 / 23.11.2026): CC via &cc=DeepLink wird von OWA teils NICHT
     // persistiert — der frühere Tool-Return sagte cc ok, der gespeicherte Draft
     // hatte keine CC-Chips. Deshalb: Empfänger des PERSISTIERTEN Drafts gegen
     // den Auftrag prüfen, fehlende CC nachziehen (UI-Chips) und erneut
-    // verifizieren; sonst klarer Warn-Return.
+    // verifizieren; sonst ehrlicher Return mit success:false.
     let ccState = null;
     if (ccStr && persisted.verified === true) {
       const recips = persisted.recipients || { to: [], cc: [] };
-      const inCc = recipientListContains(recips.cc, ccStr);
-      const inTo = recipientListContains(recips.to, ccStr);
-      if (inCc) {
-        ccState = { ccPersisted: true, ccLocation: 'cc', recipients: recips };
-      } else if (inTo) {
-        ccState = {
-          ccPersisted: false, ccLocation: 'to', recipients: recips,
-          ccNote: 'CC-Empfänger ist im Draft unter "An" statt "Cc" — Zustellung gesichert, Verteilung weicht vom Auftrag ab.'
-        };
+      const initialEval = evaluateDraftCcState({ requestedCc: ccStr, recipients: recips });
+      if (initialEval && (initialEval.ccPersisted || initialEval.ccLocation === 'to')) {
+        ccState = initialEval;
       } else {
-        const repair = await this._repairDraftCc(ccStr);
-        let ok = false;
-        let recips2 = recips;
-        let where = null;
+        const repair = await this._repairDraftCc(ccStr, activePage);
+        let repairedRecips = recips;
         if (repair.repaired) {
           const recheck = await this._readPersistedDraftRecipients();
           if (recheck.found) {
-            recips2 = recheck.recipients;
-            if (recipientListContains(recips2.cc, ccStr)) { ok = true; where = 'cc'; }
-            else if (recipientListContains(recips2.to, ccStr)) { ok = true; where = 'to'; }
+            repairedRecips = recheck.recipients;
           }
         }
-        ccState = {
-          ccPersisted: ok,
-          ...(where ? { ccLocation: where } : {}),
-          ccRepaired: Boolean(repair.repaired),
-          ...(repair.reason ? { ccRepairReason: repair.reason } : {}),
-          recipients: recips2
-        };
+        ccState = evaluateDraftCcState({
+          requestedCc: ccStr,
+          recipients: recips,
+          repair,
+          repairedRecipients: repairedRecips
+        });
       }
     }
 
@@ -4738,6 +4791,7 @@ export class OwaClient {
         preview: bodyStr.length > 200 ? bodyStr.substring(0, 200) + '...' : bodyStr,
         ...bodyMeta,
         persistedBodyVerified: persisted.verified === null ? 'unverified' : false,
+        ...(ccStr ? { ccRequested: ccStr, ccPersisted: false } : {}),
         ...signatureMeta,
         folder: 'Entwürfe (Drafts)',
         message:
@@ -4748,6 +4802,30 @@ export class OwaClient {
       };
     }
 
+    // A1 (Drafts-Only-Protokoll): CC angefordert, aber NICHT als CC persistiert ->
+    // success:false (ehrlich), der Draft bleibt in "Entwürfe" für David liegen.
+    if (ccState && ccState.ccPersisted === false) {
+      return {
+        success: false,
+        to: toStr,
+        cc: ccStr || undefined,
+        subject: subjectStr,
+        preview: bodyStr.length > 200 ? bodyStr.substring(0, 200) + '...' : bodyStr,
+        ...bodyMeta,
+        persistedBodyVerified: true,
+        ...(ccMergeResult ? { ccMergedIntoCompose: ccMergeResult.mergedIntoCompose } : {}),
+        ...ccMeta,
+        ...signatureMeta,
+        folder: 'Entwürfe (Drafts)',
+        message:
+          `WARNUNG: Entwurf wurde erstellt und gespeichert (Body verifiziert), ` +
+          `aber die angeforderten CC-Empfänger sind im PERSISTIERTEN Draft NICHT als "Cc" ` +
+          `nachweisbar${ccState.ccNote ? ' — ' + ccState.ccNote : ''}. ` +
+          `Der Draft bleibt in "Entwürfe" liegen — bitte CC manuell prüfen/ergänzen, ` +
+          `bevor du ihn sendest.`
+      };
+    }
+
     return {
       success: true,
       to: toStr,
@@ -4755,6 +4833,7 @@ export class OwaClient {
       subject: subjectStr,
       preview: bodyStr.length > 200 ? bodyStr.substring(0, 200) + '...' : bodyStr,
       ...bodyMeta,
+      ...(ccMergeResult ? { ccMergedIntoCompose: ccMergeResult.mergedIntoCompose } : {}),
       ...ccMeta,
       ...signatureMeta,
       persistedBodyVerified: true,
@@ -4762,9 +4841,7 @@ export class OwaClient {
       message:
         `Entwurf wurde in Outlook unter "Entwürfe" gespeichert und im gespeicherten Zustand verifiziert ` +
         `(Textübernahme: ${injection.method}${persisted.match === 'fuzzy' ? ', mit Abweichungen — siehe bodySollIst' : ''}).` +
-        (ccState && ccState.ccPersisted === false
-          ? ` WARNUNG: CC wurde NICHT (bzw. nicht als "Cc") persistiert${ccState.ccNote ? ' — ' + ccState.ccNote : ' — bitte im Draft manuell prüfen, bevor gesendet wird.'}`
-          : '')
+        (ccStr ? ' Angeforderte CC-Empfänger sind im gespeicherten Draft nachweisbar.' : '')
     };
   }
 
@@ -9117,35 +9194,24 @@ export class OwaClient {
     let ccState = null;
     if (ccRequested) {
       const recips = persistedRecipients || { to: [], cc: [] };
-      const inCc = recipientListContains(recips.cc, ccRequested);
-      const inTo = recipientListContains(recips.to, ccRequested);
-      if (inCc) {
-        ccState = { ccPersisted: true, ccLocation: 'cc', recipients: recips };
-      } else if (inTo) {
-        ccState = {
-          ccPersisted: false, ccLocation: 'to', recipients: recips,
-          ccNote: 'Angeforderte CC-Empfänger sind im Draft unter "An" statt "Cc" — Zustellung gesichert, Verteilung weicht vom Auftrag ab.'
-        };
+      const initialEval = evaluateDraftCcState({ requestedCc: ccRequested, recipients: recips });
+      if (initialEval && (initialEval.ccPersisted || initialEval.ccLocation === 'to')) {
+        ccState = initialEval;
       } else {
-        const repair = await this._repairDraftCc(ccRequested);
-        let ok = false;
-        let recips2 = recips;
-        let where = null;
+        const repair = await this._repairDraftCc(ccRequested, activePage);
+        let repairedRecips = recips;
         if (repair.repaired) {
           const recheck = await this._readPersistedDraftRecipients();
           if (recheck.found) {
-            recips2 = recheck.recipients;
-            if (recipientListContains(recips2.cc, ccRequested)) { ok = true; where = 'cc'; }
-            else if (recipientListContains(recips2.to, ccRequested)) { ok = true; where = 'to'; }
+            repairedRecips = recheck.recipients;
           }
         }
-        ccState = {
-          ccPersisted: ok,
-          ...(where ? { ccLocation: where } : {}),
-          ccRepaired: Boolean(repair.repaired),
-          ...(repair.reason ? { ccRepairReason: repair.reason } : {}),
-          recipients: recips2
-        };
+        ccState = evaluateDraftCcState({
+          requestedCc: ccRequested,
+          recipients: recips,
+          repair,
+          repairedRecipients: repairedRecips
+        });
       }
     }
 
@@ -9419,34 +9485,58 @@ export class OwaClient {
     }
   }
 
-  // P4: CC-Empfänger im offenen Compose-Fenster eintippen & auflösen
+  // P4/A1: CC-Empfänger im offenen Compose-Fenster eintippen & auflösen
   async _populateComposeCc(page, ccStr) {
     try {
-      const ccContainer = await page.waitForSelector(
-        'button#recipient-well-label-cc, button[aria-label*="Cc" i], input[aria-label^="Cc" i], div.qcY7b',
-        { timeout: 6000 }
-      ).catch(() => null);
+      const CC_INPUT_SEL =
+        'input[aria-label*="Cc" i], input[aria-label*="Kopie" i], ' +
+        'div[role="combobox"][aria-label*="Cc" i], div[role="combobox"][aria-label*="Kopie" i], ' +
+        'div.qcY7b input, div.qcY7b .zjzhQ, div[aria-label*="Cc" i] input, div[aria-label*="Kopie" i] input';
 
-      if (ccContainer) {
-        const ccInput = await page.$('input[aria-label^="Cc" i], div.qcY7b .zjzhQ, div[role="combobox"][aria-label*="Cc" i]');
-        if (ccInput) {
-          await ccInput.click({ force: true }).catch(() => null);
-        } else {
-          await ccContainer.click({ force: true }).catch(() => null);
+      let ccInput = await page.$(CC_INPUT_SEL).catch(() => null);
+
+      if (!ccInput) {
+        const CC_BTN_SEL =
+          'button#recipient-well-label-cc, button[aria-label*="Cc" i], button[aria-label*="Kopie" i], ' +
+          'button[title*="Cc" i], button[title*="Kopie" i]';
+
+        let ccBtn = await page.$(CC_BTN_SEL).catch(() => null);
+        if (!ccBtn) {
+          // Fallback: Suche nach Button mit Textinhalt "Cc" oder "Kopie"
+          ccBtn = await page.evaluateHandle(() => {
+            const btns = Array.from(document.querySelectorAll('button, div[role="button"]'));
+            return btns.find((b) => {
+              const t = (b.innerText || b.textContent || '').trim();
+              return t === 'Cc' || t === 'Kopie';
+            }) || null;
+          }).then((h) => h.asElement()).catch(() => null);
         }
+
+        if (ccBtn) {
+          await ccBtn.click({ force: true }).catch(() => null);
+          await page.waitForTimeout(400);
+        }
+        ccInput = await page.waitForSelector(CC_INPUT_SEL, { timeout: 4000 }).catch(() => null);
       }
-      await page.waitForTimeout(400);
+
+      if (ccInput) {
+        await ccInput.click({ force: true }).catch(() => null);
+      }
+      await page.waitForTimeout(300);
 
       const parts = String(ccStr).split(/[;,]+/).map((s) => s.trim()).filter(Boolean);
       for (const p of parts) {
-        const inputElem = await page.$('div.qcY7b input, input[aria-label^="Cc" i], div[aria-label^="Cc" i] input');
+        const inputElem = (await page.$(CC_INPUT_SEL).catch(() => null)) || ccInput;
         if (inputElem) {
           await inputElem.click({ force: true }).catch(() => null);
           await page.waitForTimeout(200);
         }
         await page.keyboard.type(p, { delay: 25 });
         await page.waitForTimeout(800);
-        const suggestion = await page.$('#FloatingSuggestionsItemId0, [role="option"][id*="Suggestion" i], [role="listbox"] [role="option"]');
+        const suggestion = await page.$(
+          '#FloatingSuggestionsItemId0, [role="option"][id*="Suggestion" i], [role="listbox"] [role="option"], ' +
+          'div[role="listbox"] div[role="option"]'
+        ).catch(() => null);
         if (suggestion) {
           await suggestion.click().catch(() => null);
         } else {
@@ -9462,9 +9552,9 @@ export class OwaClient {
   }
 
   // P4: Fehlende CC-Adresse im offenen Draft nachziehen (UI-Chips) und speichern.
-  async _repairDraftCc(ccStr) {
+  async _repairDraftCc(ccStr, targetPage = null) {
     try {
-      const page = await this.getPage(true);
+      const page = targetPage || await this.getPage(true);
       // Falls OWA den Entwurf im Lesemodus geöffnet hat: "Entwurf bearbeiten" klicken
       const editBtn = await page.$(
         'button[aria-label*="Entwurf bearbeiten" i], button[aria-label*="Edit draft" i], ' +

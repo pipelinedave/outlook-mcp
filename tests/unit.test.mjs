@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveFolder, buildComposeUrl, buildCalendarComposeUrl, buildCalendarWeekUrl, normalizeCalendarDate, FOLDER_MAP, parseWeekHeaderText, parseEventLabel, classifyEventStatus, parseMailRowTimestamp, parseNumericDayHeaderText, resolveRenderedWeekFromCandidates, isWorkLocationPseudoSlot, dedupeBusySlots, partitionSlotsByRange, formatCalendarDiagnostics, FREEBUSY_TOTAL_BUDGET_MS, FREEBUSY_MAX_BUTTON_CLICKS, FREEBUSY_CLICK_RENDER_WAIT_MS, FREEBUSY_MIN_REMAINING_FOR_ESCALATION_MS, phaseBudgetMs, affordableClicks, weekButtonCandidates, evaluateClickVerification, shouldTryNextCandidate, classifyButtonFailure, assembleFreeBusyDiagnostics, slotExtractionWarning, collectCalendarEventLabels, isCalendarEventLabel, filterCalendarHeaderCandidates, isVisibleCalendarElement, parseWeekNumberFromNav, parseNavWeekRange, isoWeekMonday, resolveWeekFromNavButtons, MAILBOX_VERIFICATION_SOURCES, resolveMailboxVerification, isEventGridLabel, EVENT_LABEL_PATTERNS, eventWaitBudgetMs, pollUntilEventGrid, FREEBUSY_EVENT_WAIT_MAX_MS, FREEBUSY_EVENT_WAIT_RESERVE_MS, FREEBUSY_EVENT_WAIT_POLL_MS, EVENT_WAIT_OUTCOMES, canClickSameDirection, weekProbeSkipEntry, eventWaitWarning, CALENDAR_EVENT_SOURCES, eventSourcePlan, normalizeClockTime, mapXToDayColumn, mapYToClockTime, estimateHourPx, buildGeometryEventLabel, deriveEventLabelFromNode, resolveDataQuality, DATA_QUALITY_VALUES, resolveEventWaitOutcome, verifyBodyInserted, isWritableEditor, resolveBodyInserted, isHistoryPreserved, isRealComposeEditor, classifyBodyMatch, buildBodySollIstDiff, normalizeBodyForCompare, evidenceMatchesExpected, parseFlexibleDateInput, resolveReplyTargetAssertion, recipientListContains, extractEmailLike, selectNewestReplyRowCandidate } from '../src/owa.js';
+import { resolveFolder, buildComposeUrl, buildCalendarComposeUrl, buildCalendarWeekUrl, normalizeCalendarDate, FOLDER_MAP, parseWeekHeaderText, parseEventLabel, classifyEventStatus, parseMailRowTimestamp, parseNumericDayHeaderText, resolveRenderedWeekFromCandidates, isWorkLocationPseudoSlot, dedupeBusySlots, partitionSlotsByRange, formatCalendarDiagnostics, FREEBUSY_TOTAL_BUDGET_MS, FREEBUSY_MAX_BUTTON_CLICKS, FREEBUSY_CLICK_RENDER_WAIT_MS, FREEBUSY_MIN_REMAINING_FOR_ESCALATION_MS, phaseBudgetMs, affordableClicks, weekButtonCandidates, evaluateClickVerification, shouldTryNextCandidate, classifyButtonFailure, assembleFreeBusyDiagnostics, slotExtractionWarning, collectCalendarEventLabels, isCalendarEventLabel, filterCalendarHeaderCandidates, isVisibleCalendarElement, parseWeekNumberFromNav, parseNavWeekRange, isoWeekMonday, resolveWeekFromNavButtons, MAILBOX_VERIFICATION_SOURCES, resolveMailboxVerification, isEventGridLabel, EVENT_LABEL_PATTERNS, eventWaitBudgetMs, pollUntilEventGrid, FREEBUSY_EVENT_WAIT_MAX_MS, FREEBUSY_EVENT_WAIT_RESERVE_MS, FREEBUSY_EVENT_WAIT_POLL_MS, EVENT_WAIT_OUTCOMES, canClickSameDirection, weekProbeSkipEntry, eventWaitWarning, CALENDAR_EVENT_SOURCES, eventSourcePlan, normalizeClockTime, mapXToDayColumn, mapYToClockTime, estimateHourPx, buildGeometryEventLabel, deriveEventLabelFromNode, resolveDataQuality, DATA_QUALITY_VALUES, resolveEventWaitOutcome, verifyBodyInserted, isWritableEditor, resolveBodyInserted, isHistoryPreserved, isRealComposeEditor, classifyBodyMatch, buildBodySollIstDiff, normalizeBodyForCompare, evidenceMatchesExpected, parseFlexibleDateInput, resolveReplyTargetAssertion, recipientListContains, extractEmailLike, selectNewestReplyRowCandidate, evaluateDraftCcState } from '../src/owa.js';
 import { config } from '../src/config.js';
 import { owaClient } from '../src/owa.js';
 
@@ -2507,6 +2507,111 @@ describe('recipientListContains - CC-Persistenz-Beweis (P4, Befund 15.10.2026)',
   test('leerer erwarteter Wert -> trivially true', () => {
     assert.equal(recipientListContains([], ''), true);
     assert.equal(recipientListContains([], null), true);
+  });
+});
+
+describe('evaluateDraftCcState - Gemeinsamer CC-Beweis für createDraft & replyDraft (23.11.2026)', () => {
+  test('kein CC angefordert -> null', () => {
+    assert.equal(evaluateDraftCcState({ requestedCc: '' }), null);
+    assert.equal(evaluateDraftCcState({ requestedCc: null }), null);
+    assert.equal(evaluateDraftCcState({ requestedCc: undefined }), null);
+  });
+
+  test('CC direkt in recips.cc nachweisbar -> ccPersisted: true, ccLocation: "cc"', () => {
+    const res = evaluateDraftCcState({
+      requestedCc: 'mathis.kuenzel@d-velop.de',
+      recipients: {
+        to: ['lucas.reinhard@lkgi.de'],
+        cc: ['Künzel, Mathis <Mathis.Kuenzel@d-velop.de>']
+      }
+    });
+    assert.ok(res);
+    assert.equal(res.ccPersisted, true);
+    assert.equal(res.ccLocation, 'cc');
+    assert.equal(res.recipients.to.length, 1);
+  });
+
+  test('CC versehentlich in recips.to gelandet -> ccPersisted: false, ccLocation: "to"', () => {
+    const res = evaluateDraftCcState({
+      requestedCc: 'mathis.kuenzel@d-velop.de',
+      recipients: {
+        to: ['mathis.kuenzel@d-velop.de', 'lucas.reinhard@lkgi.de'],
+        cc: []
+      }
+    });
+    assert.ok(res);
+    assert.equal(res.ccPersisted, false);
+    assert.equal(res.ccLocation, 'to');
+    assert.ok(res.ccNote && res.ccNote.includes('"An" statt "Cc"'));
+  });
+
+  test('CC fehlt im Entwurf, kein Repair -> ccPersisted: false, ccRepaired: false', () => {
+    const res = evaluateDraftCcState({
+      requestedCc: 'mathis.kuenzel@d-velop.de',
+      recipients: {
+        to: ['lucas.reinhard@lkgi.de'],
+        cc: []
+      }
+    });
+    assert.ok(res);
+    assert.equal(res.ccPersisted, false);
+    assert.equal(res.ccRepaired, false);
+  });
+
+  test('CC fehlt im Entwurf, Repair erfolgreich und nachweisbar -> ccPersisted: true, ccRepaired: true', () => {
+    const res = evaluateDraftCcState({
+      requestedCc: 'mathis.kuenzel@d-velop.de',
+      recipients: {
+        to: ['lucas.reinhard@lkgi.de'],
+        cc: []
+      },
+      repair: { repaired: true },
+      repairedRecipients: {
+        to: ['lucas.reinhard@lkgi.de'],
+        cc: ['mathis.kuenzel@d-velop.de']
+      }
+    });
+    assert.ok(res);
+    assert.equal(res.ccPersisted, true);
+    assert.equal(res.ccRepaired, true);
+    assert.equal(res.ccLocation, 'cc');
+  });
+
+  test('CC fehlt im Entwurf, Repair fehlgeschlagen -> ccPersisted: false, ccRepairReason vorhanden', () => {
+    const res = evaluateDraftCcState({
+      requestedCc: 'mathis.kuenzel@d-velop.de',
+      recipients: {
+        to: ['lucas.reinhard@lkgi.de'],
+        cc: []
+      },
+      repair: { repaired: false, reason: 'Timeout beim Klick auf CC' }
+    });
+    assert.ok(res);
+    assert.equal(res.ccPersisted, false);
+    assert.equal(res.ccRepaired, false);
+    assert.equal(res.ccRepairReason, 'Timeout beim Klick auf CC');
+  });
+
+  test('Mehrere CC-Empfänger (Semikolon-getrennt) müssen alle nachweisbar sein', () => {
+    const res = evaluateDraftCcState({
+      requestedCc: 'a@adesso.de; b@adesso.de',
+      recipients: {
+        to: ['c@adesso.de'],
+        cc: ['a@adesso.de']
+      }
+    });
+    assert.ok(res);
+    assert.equal(res.ccPersisted, false, 'Nur einer von zwei CCs reicht nicht');
+
+    const res2 = evaluateDraftCcState({
+      requestedCc: 'a@adesso.de; b@adesso.de',
+      recipients: {
+        to: ['c@adesso.de'],
+        cc: ['a@adesso.de', 'b@adesso.de']
+      }
+    });
+    assert.ok(res2);
+    assert.equal(res2.ccPersisted, true);
   });
 });
 
