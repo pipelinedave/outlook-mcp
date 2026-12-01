@@ -4710,9 +4710,15 @@ export class OwaClient {
       };
     }
 
-    // Save draft
+    // Save draft: Fokus sicher zurück in den Editor setzen (nach CC-Befüllung
+    // kann der Fokus sonst auf einem Button liegen, sodass OWA Control+s ignoriert).
+    const editorBeforeSave = await activePage.$(EDITOR_SEL).catch(() => null);
+    if (editorBeforeSave) {
+      await editorBeforeSave.focus().catch(() => null);
+      await activePage.waitForTimeout(150);
+    }
     await activePage.keyboard.press('Control+s');
-    await activePage.waitForTimeout(3000);
+    await activePage.waitForTimeout(3500);
 
     // PERSISTIERTER NACHWEIS — derselbe Beweisstandard wie replyDraft.
     // Bei CC-Auftrag zusätzlich die persistierten Empfänger mitlesen.
@@ -9147,7 +9153,17 @@ export class OwaClient {
       };
     }
 
-    // 7. Save draft
+    // 7. Save draft: Fokus sicher zurück in den Editor setzen
+    const replyEditorBeforeSave = await activePage.$(
+      'div[role="textbox"][contenteditable="true"][aria-label*="Message body" i], ' +
+      'div[role="textbox"][contenteditable="true"][aria-label*="Nachrichtentext" i], ' +
+      '[contenteditable="true"][aria-label*="Message body" i], ' +
+      '[contenteditable="true"][aria-label*="Nachrichtentext" i]'
+    ).catch(() => null);
+    if (replyEditorBeforeSave) {
+      await replyEditorBeforeSave.focus().catch(() => null);
+      await activePage.waitForTimeout(150);
+    }
     await activePage.keyboard.press('Control+s');
     await activePage.waitForTimeout(3500);
 
@@ -9543,8 +9559,11 @@ export class OwaClient {
           await page.keyboard.press('Enter');
         }
         await page.waitForTimeout(400);
-        await page.keyboard.press('Escape').catch(() => null);
-        await page.waitForTimeout(300);
+        const listboxStillOpen = await page.$('[role="listbox"] [role="option"], [role="option"][id*="Suggestion" i]').catch(() => null);
+        if (listboxStillOpen) {
+          await page.keyboard.press('Escape').catch(() => null);
+          await page.waitForTimeout(300);
+        }
       }
     } catch (e) {
       // Best-effort in compose
