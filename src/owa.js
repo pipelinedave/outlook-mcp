@@ -280,26 +280,35 @@ export function resolveReplyTargetAssertion({ evidence = '', senderEvidence = ''
 function foldNfc(s) {
   return String(s || '').normalize('NFC').toLowerCase();
 }
+function foldGerman(s) {
+  return foldNfc(s)
+    .replace(/ä/g, 'ae')
+    .replace(/ö/g, 'oe')
+    .replace(/ü/g, 'ue')
+    .replace(/ß/g, 'ss');
+}
 export function recipientListContains(list, expected) {
   if (!expected || !String(expected).trim()) return true;
   const hay = (Array.isArray(list) ? list : [list])
     .map((x) => foldNfc(x))
     .join(' ; ');
   if (!hay.trim()) return false;
+  const hayDe = foldGerman(hay);
   const parts = foldNfc(expected).split(/[;,]+/)
     .map((s) => s.trim())
     .filter(Boolean);
   if (parts.length === 0) return hay.includes(foldNfc(expected).trim());
   // Jede erwartete Adresse muss nachweisbar sein; Alternative: Match auf den
   // reinen Adressteil (Chip-Label "Name <mail@x.de>" enthält die Adresse) oder
-  // Klarnamen-Bestandteile bei internen M365-Kontakten (z.B. "Placke, Gabriel").
+  // Klarnamen-Bestandteile bei internen M365-Kontakten (z.B. "Placke, Gabriel"
+  // oder Umlaut-Mapping "Kuenzel" <-> "Künzel").
   return parts.every((p) => {
     if (hay.includes(p)) return true;
     const addr = p.match(/<([^>]+)>/);
     if (addr && hay.includes(addr[1].trim())) return true;
     const emailPrefix = (addr ? addr[1] : p).split('@')[0];
     const nameParts = emailPrefix.split(/[._-]+/).filter((part) => part.length >= 3);
-    if (nameParts.length > 0 && nameParts.every((part) => hay.includes(part))) {
+    if (nameParts.length > 0 && nameParts.every((part) => hay.includes(part) || hayDe.includes(foldGerman(part)))) {
       return true;
     }
     return false;
@@ -9452,8 +9461,9 @@ export class OwaClient {
         };
         // Chips: title/aria-label enthält eine E-Mail-Adresse ODER Name aus M365 Directory
         for (const chip of document.querySelectorAll('[title*="@"], [aria-label*="@"], [class*="_EType_RECIPIENT_ENTITY"], [class*="validPill"]')) {
+          if (chip.closest && chip.closest('[data-convid]')) continue;
           let label = (chip.getAttribute('title') || chip.getAttribute('aria-label') || chip.innerText || '').trim();
-          label = label.replace(/^(offline|abwesend|beschäftigt|away|available|busy)\s*/i, '');
+          label = label.replace(/^(offline|abwesend|beschäftigt|away|available|busy|out-of-office)\s*/i, '');
           push(wellOf(chip), label);
         }
         // Frisch getippte, noch nicht als Chip gerenderte Werte in Eingabefeldern
@@ -9504,12 +9514,33 @@ export class OwaClient {
   // P4/A1: CC-Empfänger im offenen Compose-Fenster eintippen & auflösen
   async _populateComposeCc(page, ccStr) {
     try {
-      const CC_INPUT_SEL =
-        'input[aria-label*="Cc" i], input[aria-label*="Kopie" i], ' +
-        'div[role="combobox"][aria-label*="Cc" i], div[role="combobox"][aria-label*="Kopie" i], ' +
-        'div.qcY7b input, div.qcY7b .zjzhQ, div[aria-label*="Cc" i] input, div[aria-label*="Kopie" i] input';
+      // Priorisierte Selektoren (einzeln in Reihenfolge prüfen, da querySelector(a,b)
+      // sonst nach DOM-Reihenfolge ein falsches/verstecktes <input> weiter oben trifft!).
+      const CC_INPUT_CANDIDATES = [
+        'div[contenteditable="true"][aria-label="Cc" i]',
+        'div[contenteditable="true"][aria-label="Kopie" i]',
+        'input[aria-label="Cc" i]',
+        'input[aria-label="Kopie" i]',
+        'div[role="combobox"][aria-label="Cc" i]',
+        'div[role="combobox"][aria-label="Kopie" i]',
+        'div[contenteditable="true"][aria-label*="Cc" i]',
+        'div[contenteditable="true"][aria-label*="Kopie" i]',
+        'input[aria-label*="Cc" i]',
+        'input[aria-label*="Kopie" i]'
+      ];
+      const CC_INPUT_SEL = CC_INPUT_CANDIDATES.join(', ');
+      const findCcInput = async () => {
+        for (const sel of CC_INPUT_CANDIDATES) {
+          const el = await page.$(sel).catch(() => null);
+          if (el) {
+            const vis = await el.isVisible().catch(() => true);
+            if (vis) return el;
+          }
+        }
+        return null;
+      };
 
-      let ccInput = await page.$(CC_INPUT_SEL).catch(() => null);
+      let ccInput = await findCcInput();
 
       if (!ccInput) {
         const CC_BTN_SEL =
@@ -9542,10 +9573,41 @@ export class OwaClient {
 
       const parts = String(ccStr).split(/[;,]+/).map((s) => s.trim()).filter(Boolean);
       for (const p of parts) {
-        const inputElem = (await page.$(CC_INPUT_SEL).catch(() => null)) || ccInput;
-        if (inputElem) {
+        const inputElem = (await findCcInput()) || ccInput;
+        if (!inputElem) {
+          // Guard: ohne echtes CC-Eingabefeld niemals tippen (sonst landet CC im Mail-Body!)
+          return false;
+        }
+        await inputElem.scrollIntoViewIfNeeded().catch(() => null);
+        const box = await inputElem.boundingBox().catch(() => null);
+        if (box && box.width > 0 && box.height > 0) {
+          await page.mouse.click(box.x + Math.min(24, box.width / 2), box.y + box.height / 2);
+        } else {
           await inputElem.click({ force: true }).catch(() => null);
-          await page.waitForTimeout(200);
+        }
+        // Programmatischer Fokus + Caret ins CC-Feld (verhindert, dass Fokus im Body hängen bleibt)
+        await page.evaluate((el) => {
+          try {
+            el.focus();
+            if (el.isContentEditable) {
+              const range = document.createRange();
+              range.selectNodeContents(el);
+              range.collapse(false);
+              const sel = window.getSelection();
+              sel.removeAllRanges();
+              sel.addRange(range);
+            }
+          } catch {}
+        }, inputElem).catch(() => null);
+        await page.waitForTimeout(200);
+        const focusInBody = await page.evaluate(() => {
+          const ae = document.activeElement;
+          const aria = (ae && ae.getAttribute && ae.getAttribute('aria-label')) || '';
+          return /message body|nachrichtentext/i.test(aria);
+        }).catch(() => false);
+        if (focusInBody) {
+          // Guard: Fokus hängt noch im Body-Editor — niemals CC in den Body tippen!
+          return false;
         }
         await page.keyboard.type(p, { delay: 25 });
         await page.waitForTimeout(800);
@@ -9553,10 +9615,9 @@ export class OwaClient {
           '#FloatingSuggestionsItemId0, [role="option"][id*="Suggestion" i], [role="listbox"] [role="option"], ' +
           'div[role="listbox"] div[role="option"]'
         ).catch(() => null);
+        await page.keyboard.press('Enter');
         if (suggestion) {
-          await suggestion.click().catch(() => null);
-        } else {
-          await page.keyboard.press('Enter');
+          await page.waitForTimeout(200);
         }
         await page.waitForTimeout(400);
         const listboxStillOpen = await page.$('[role="listbox"] [role="option"], [role="option"][id*="Suggestion" i]').catch(() => null);
