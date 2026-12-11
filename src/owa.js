@@ -4636,14 +4636,21 @@ export class OwaClient {
       const fallbackHtml = realmTemplate && realmTemplate.html ? realmTemplate.html : DEFAULT_SIGNATURE_HTML;
       if (fallbackHtml) {
         await editor.evaluate((el, sig) => {
+          // Trusted-Types-sicher (OWA-CSP 'require-trusted-types-for script' seit 10.12.2026):
+          // innerHTML-Zuweisung wirft dort "TrustedHTML assignment" — daher echte
+          // DOM-Knoten bauen bzw. Signatur-HTML via DOMParser (kein TT-Sink, inertes
+          // Dokument) importieren.
           const p = document.createElement('p');
-          p.innerHTML = '<br>';
+          p.appendChild(document.createElement('br'));
           const p2 = document.createElement('p');
-          p2.innerHTML = '<br>';
+          p2.appendChild(document.createElement('br'));
           el.appendChild(p);
           el.appendChild(p2);
           const div = document.createElement('div');
-          div.innerHTML = sig;
+          const parsed = new DOMParser().parseFromString(sig, 'text/html');
+          for (const node of Array.from(parsed.body.childNodes)) {
+            div.appendChild(document.importNode(node, true));
+          }
           el.appendChild(div);
         }, fallbackHtml);
         await activePage.waitForTimeout(300);
