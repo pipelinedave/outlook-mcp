@@ -153,6 +153,45 @@ export function buildBodySollIstDiff(expectedBody, actualText) {
   };
 }
 
+// STRING-basierte HTML->Text-Konvertierung fuer den Signatur-Fallback (Fix R2,
+// 12.12.2026): OWA erzwingt Trusted Types und monkey-patcht inzwischen auch
+// DOMParser.parseFromString — createDraft darf deshalb kein DOM-HTML-Parsing
+// mehr beruehren. Die Konvertierung laeuft rein auf dem String (Regex, keine
+// DOM-API) im Node-Kontext; in die Page geht nur der fertige Klartext (via
+// keyboard.insertText). Die sichtbaren Textzeilen (Name, Firma, Mailbox-Adresse,
+// Link-Hosts als Klartext) bleiben erhalten, damit bodyHasSignature() die
+// Signatur am persistierten Draft weiterhin nachweisen kann.
+export function signatureHtmlToPlainText(html) {
+  return String(html || '')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    // Zeilen-/Blockumbrueche zuerst in Newlines uebersetzen (Reihenfolge wichtig)
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|tr|li|h[1-6]|td)>/gi, '\n')
+    // alle uebrigen Tags entfernen (string-basiert, kein DOM)
+    .replace(/<[^>]*>/g, '')
+    // haeufigste HTML-Entities aufloesen
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0?39;/gi, "'")
+    .replace(/&auml;/gi, 'ä')
+    .replace(/&ouml;/gi, 'ö')
+    .replace(/&uuml;/gi, 'ü')
+    .replace(/&Auml;/gi, 'Ä')
+    .replace(/&Ouml;/gi, 'Ö')
+    .replace(/&Uuml;/gi, 'Ü')
+    .replace(/&szlig;/gi, 'ß')
+    // Zeilen aufräumen (Whitespace je Zeile kollabieren, Leerzeilen herausfiltern)
+    .split('\n')
+    .map((l) => l.replace(/[ \t]+/g, ' ').trim())
+    .filter((l) => l.length > 0)
+    .join('\n')
+    .trim();
+}
+
 // Toleranter Beweis, dass ein erwarteter Wert (Absender/Empfaenger/Betreff)
 // in den gesammelten Beweis-Texten der Quellmail steckt (Befund 15.10.2026,
 // Fehl-Reply auf Prignitz/Isenberg statt UHK). Toleranzstufen:
@@ -4618,6 +4657,11 @@ export class OwaClient {
     // OWA-Account-Signatur, die OWA beim Oeffnen automatisch einsetzt).
     let preInsertText = await editor.evaluate((el) => (el.innerText || el.textContent || '').trim());
 
+    // Diagnose zum Signatur-Fallback (Fix R2): Versucht und injiziert? Geht als
+    // sigFallback in den Return — signaturePresent=false ohne Ursache ist hier
+    // sonst nicht unterscheidbar (OWA-Sig verzögert gerendert vs. Injection fehlgeschlagen).
+    let sigFallbackInfo = null;
+
     // FALLBACK-SIGNATUR (Befund 16.11.2026): Hat OWA keine Signatur vorab geladen,
     // injecten wir die SIGNATUR DES REALMS (A2: Template aus signature-templates.json,
     // read-only aus dem Postfach extrahiert) — erst ohne Realm-Template greift das
@@ -4635,26 +4679,46 @@ export class OwaClient {
       const realmTemplate = loadSignatureTemplate(this.realm);
       const fallbackHtml = realmTemplate && realmTemplate.html ? realmTemplate.html : DEFAULT_SIGNATURE_HTML;
       if (fallbackHtml) {
-        await editor.evaluate((el, sig) => {
-          // Trusted-Types-sicher (OWA-CSP 'require-trusted-types-for script' seit 10.12.2026):
-          // innerHTML-Zuweisung wirft dort "TrustedHTML assignment" — daher echte
-          // DOM-Knoten bauen bzw. Signatur-HTML via DOMParser (kein TT-Sink, inertes
-          // Dokument) importieren.
-          const p = document.createElement('p');
-          p.appendChild(document.createElement('br'));
-          const p2 = document.createElement('p');
-          p2.appendChild(document.createElement('br'));
-          el.appendChild(p);
-          el.appendChild(p2);
-          const div = document.createElement('div');
-          const parsed = new DOMParser().parseFromString(sig, 'text/html');
-          for (const node of Array.from(parsed.body.childNodes)) {
-            div.appendChild(document.importNode(node, true));
+        sigFallbackInfo = { attempted: true, injected: false };
+        // Trusted-Types-Fix R2 (12.12.2026): OWA monkey-patcht inzwischen auch
+        // DOMParser.parseFromString ("This document requires 'TrustedHTML' assignment") —
+        // die R1-DOMParser-Variante war damit im Live-Smoke ebenfalls blockiert (Halb-Draft
+        // nur mit Betreff, Body wurde nie eingefuegt). createDraft arbeitet jetzt KOMPLET
+        // ohne DOM-HTML-Parsing: Die Signatur-HTML wird STRING-basiert zu Klartext
+        // konvertiert (Node-Kontext, s. signatureHtmlToPlainText) und wie der Body über
+        // den bewährten CDP-Weg keyboard.insertText am Editor-Ende angehängt — der
+        // Serialisierungs-Weg, den das Editor-Modell übernimmt (Live-Befund 09.10.2026).
+        // Kann der Caret nicht an das Inhaltlende gesetzt werden, entfaellt die
+        // Fallback-Signatur; die A2-Assertion (signaturePresent) meldet das ehrlich am
+        // persistierten Draft.
+        const sigText = signatureHtmlToPlainText(fallbackHtml);
+        if (sigText) {
+          await editor.click();
+          await activePage.waitForTimeout(200);
+          const caretAtEnd = await editor.evaluate((el) => {
+            try {
+              const range = document.createRange();
+              range.selectNodeContents(el);
+              range.collapse(false); // Caret an das INHALTSENDE (kein Ctrl+A)
+              const sel = window.getSelection();
+              sel.removeAllRanges();
+              sel.addRange(range);
+              el.focus();
+              return true;
+            } catch (e) {
+              return false;
+            }
+          });
+          if (caretAtEnd) {
+            // Fuehrende Leerzeilen trennen den Body (der danach VOR der Signatur
+            // getippt wird — der Caret wird unten an den Inhaltsanfang gesetzt)
+            // sichtbar von der Signatur ab.
+            await activePage.keyboard.insertText('\n\n' + sigText);
+            await activePage.waitForTimeout(300);
           }
-          el.appendChild(div);
-        }, fallbackHtml);
-        await activePage.waitForTimeout(300);
-        preInsertText = await editor.evaluate((el) => (el.innerText || el.textContent || '').trim());
+          sigFallbackInfo.injected = caretAtEnd;
+          preInsertText = await editor.evaluate((el) => (el.innerText || el.textContent || '').trim());
+        }
       }
     }
 
@@ -4801,7 +4865,8 @@ export class OwaClient {
     const bodyMeta = {
       bodyInsertSource: injection.method,
       bodyMatch: persisted.match || 'unverified',
-      ...(persisted.match === 'fuzzy' ? { bodySollIst: persisted.diff } : {})
+      ...(persisted.match === 'fuzzy' ? { bodySollIst: persisted.diff } : {}),
+      ...(sigFallbackInfo ? { sigFallback: sigFallbackInfo } : {})
     };
 
     if (persisted.verified !== true) {

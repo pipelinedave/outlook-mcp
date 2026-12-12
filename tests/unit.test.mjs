@@ -2781,3 +2781,61 @@ describe('signatureTemplates - Realm-Mapping + Fingerprint (A2)', () => {
     assert.equal(m.bodyHasSignature(nfdBody, t1), true);
   });
 });
+
+// ============================================================================
+// Fix R2 (12.12.2026): createDraft-Signatur-Fallback OHNE DOM-HTML-Parsing.
+// OWA blockt Trusted-Types-Sinks UND monkey-patcht inzwischen auch
+// DOMParser.parseFromString — der Fallback konvertiert Signatur-HTML jetzt
+// string-basiert zu Klartext (signatureHtmlToPlainText) und injiziert ihn
+// über den bewährten keyboard.insertText-Weg.
+// ============================================================================
+describe('signatureHtmlToPlainText - Fix R2 (string-basiert, kein DOM)', () => {
+  test('Wandelt Signatur-HTML string-basiert in Klartext (Tags weg, Zeilen, Entities)', async () => {
+    const { signatureHtmlToPlainText } = await import('../src/owa.js');
+    const html = '<div><p>Mit freundlichen Grüßen</p><p style="x">David Hallmann</p>' +
+      '<a href="mailto:david.hallmann@d-velop.de">David.Hallmann@d-velop.de</a><br>' +
+      'adesso SE&nbsp;Köln &amp; More</div>';
+    const text = signatureHtmlToPlainText(html);
+    assert.equal(/<[a-z!/]/i.test(text), false, 'keine HTML-Tags mehr im Ergebnis');
+    assert.ok(text.includes('Mit freundlichen Grüßen'), 'Umlaut-Entity-Text bleibt erhalten');
+    assert.ok(text.includes('adesso SE Köln & More'), '&nbsp;/&amp; aufgeloest');
+    assert.ok(text.split('\n').length >= 3, 'Blocktags/br erzeugen Zeilenumbrueche');
+  });
+
+  test('Fehlende/leere Eingabe -> leerer String (Fallback greift dann nicht)', async () => {
+    const { signatureHtmlToPlainText } = await import('../src/owa.js');
+    assert.equal(signatureHtmlToPlainText(''), '');
+    assert.equal(signatureHtmlToPlainText(null), '');
+    assert.equal(signatureHtmlToPlainText(undefined), '');
+  });
+
+  test('A2 bleibt erfüllt: konvertierte Realm-Templates matchen bodyHasSignature', async () => {
+    const { signatureHtmlToPlainText } = await import('../src/owa.js');
+    const m = await import('../src/signatureTemplates.js');
+    for (const [realm, tpl] of Object.entries(m.loadSignatureTemplates())) {
+      const text = signatureHtmlToPlainText(tpl.html);
+      assert.equal(m.bodyHasSignature(text, tpl), true,
+        `Realm ${realm}: Marker müssen im string-konvertierten Text erhalten bleiben`);
+    }
+  });
+
+  test('Regression-Anker: createDraft-Pfad ohne parseFromString/innerHTML-Assignment', async () => {
+    const fs = await import('node:fs');
+    const src = fs.readFileSync(new URL('../src/owa.js', import.meta.url), 'utf-8');
+    const createDraftBody = src.slice(
+      src.indexOf('async createDraft({ to, subject, body, cc })'),
+      src.indexOf('async createCalendarEvent(')
+    );
+    // Nur CODE pruefen (Kommentare raus) — der Kommentar dokumentiert bewusst,
+    // WARUM parseFromString blockiert ist; verboten ist nur der AUFRUF im Code.
+    const codeOnly = createDraftBody
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .filter((l) => !/^\s*\/\//.test(l))
+      .join('\n');
+    assert.equal(codeOnly.includes('parseFromString'), false, 'kein DOMParser mehr im createDraft-Pfad');
+    assert.equal(codeOnly.includes('.innerHTML ='), false, 'kein innerHTML-Assignment im createDraft-Pfad');
+    assert.ok(createDraftBody.includes('signatureHtmlToPlainText'), 'string-Konvertierung im Fallback-Pfad');
+    assert.ok(createDraftBody.includes('_injectBodyText'), 'Body via bewährter CDP-Routine');
+  });
+});
