@@ -1,0 +1,513 @@
+import { test, describe, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  OwaClient,
+  buildCalendarMonthUrl,
+  monthIndex,
+  monthDelta,
+  monthSpan,
+  monthsBetween,
+  parseMonthHeaderText,
+  verifyMonthCoverage,
+  missingMonths,
+  resolveCalendarViewPlan,
+  dedupeEventSlots,
+  buildEventListFromLabels
+} from '../src/owa.js';
+import { browserManager } from '../src/browser.js';
+
+// ===========================================================================
+// Monatsansicht-Lesepfad (13.12.2026): outlook_list_calendar_events muss
+// beliebige Zeiträume lesen können. Der eigentliche Fehler war NICHT "Woche
+// statt Monat", sondern die STILLE TEILMENGE: 07.–31.12. lieferte nur 07.–13.12.
+// und meldete Erfolg. Diese Tests sichern:
+//  1) Header-/Datums-Arithmetik der Monatsansicht (reine Funktionen),
+//  2) die Coverage-Verifikation (rangeVerified + uncoveredRanges),
+//  3) den echten Aufruferpfad OwaClient.listCalendarEvents({view:'month'})
+//     gegen ein Fake-DOM (Navigation, Extraktion, Phantom-Monat, kein Render,
+//     mehrere Monate, "+N more"-Truncation),
+//  4) den Wochenpfad, der Mehrwochen-Zeiträume jetzt ehrlich als unvollständig
+//     ausweist.
+// Browser wird (wie in calendar-list.test.mjs) durch ein Fake-`page` ersetzt;
+// page.evaluate ist der ECHTE evaluate-Callback gegen ein Fake-DOM.
+// ===========================================================================
+
+// --- Minimale CSS-Selektor-Auswertung für das Fake-DOM ---------------------
+function simpleMatches(el, sel) {
+  const s = String(sel).trim();
+  if (!s) return false;
+  if (s === '*') return true;
+  const m = /^([a-zA-Z][\w-]*)?((?:\[[^\]]*\])*)$/.exec(s);
+  if (!m) return false;
+  const [, tag, attrBlock] = m;
+  if (tag && String(el.tagName || '').toLowerCase() !== tag.toLowerCase()) return false;
+  const attrRe = /\[([\w-]+)\s*(\*=|=)?\s*"([^"]*)"\s*(i)?\]/g;
+  let a;
+  while ((a = attrRe.exec(attrBlock || '')) !== null) {
+    const [, name, op, value, ci] = a;
+    const actual = el.getAttribute ? el.getAttribute(name) : null;
+    if (actual == null) return false;
+    const hay = ci ? String(actual).toLowerCase() : String(actual);
+    const nee = ci ? value.toLowerCase() : value;
+    if (op === '*=') { if (hay.indexOf(nee) < 0) return false; }
+    else if (hay !== nee) return false;
+  }
+  return true;
+}
+
+const splitTop = (s) => {
+  const out = [];
+  let depth = 0;
+  let q = false;
+  let cur = '';
+  for (const ch of s) {
+    if (ch === '"') q = !q;
+    if (!q) {
+      if (ch === '[') depth++;
+      else if (ch === ']') depth--;
+      else if (depth === 0 && /\s/.test(ch)) {
+        if (cur) { out.push(cur); cur = ''; }
+        continue;
+      }
+    }
+    cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out;
+};
+
+function selectorMatches(el, sel) {
+  for (const alt of String(sel).split(',').map((s) => s.trim()).filter(Boolean)) {
+    const chain = splitTop(alt);
+    let i = chain.length - 1;
+    if (!simpleMatches(el, chain[i])) continue;
+    let node = el.parent || null;
+    i--;
+    let ok = true;
+    while (i >= 0) {
+      let found = false;
+      while (node) {
+        if (simpleMatches(node, chain[i])) { found = true; node = node.parent || null; break; }
+        node = node.parent || null;
+      }
+      if (!found) { ok = false; break; }
+      i--;
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+const mkNode = (over = {}) => ({
+  tagName: over.tag || 'DIV',
+  parent: over.parent || null,
+  attrs: over.attrs || {},
+  innerText: over.text || '',
+  get textContent() { return this.innerText; },
+  offsetParent: over.offsetParent === undefined ? {} : over.offsetParent,
+  getBoundingClientRect: () => over.rect || { x: 0, y: 0, left: 0, top: 0, width: 300, height: 40 },
+  getAttribute(name) {
+    if (name === 'class') return over.className || (this.attrs.class || null);
+    return this.attrs[name] !== undefined ? this.attrs[name] : null;
+  },
+  click() {
+    if (typeof over.onClick === 'function') { over.onClick(); return; }
+    throw new Error('not clickable');
+  }
+});
+
+const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const addDays = (isoDate, n) => iso(new Date(new Date(isoDate + 'T00:00:00').getTime() + n * 86400000));
+const MONTH_EN = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const addMonths = ({ year, month }, n) => {
+  const key = year * 12 + (month - 1) + n;
+  return { year: Math.floor(key / 12), month: (key % 12) + 1 };
+};
+
+// ---------------------------------------------------------------------------
+// Fake-Monatsansicht: Header + Nav-Buttons + Termin-Chips als aria-labels.
+// `labelsByMonth(year, month)` liefert die Termine des GERENDERTEN Monats —
+// damit ist prüfbar, dass pro Monat wirklich der richtige Render gelesen wird.
+// ---------------------------------------------------------------------------
+const buildMonthCalendar = ({
+  displayed = { year: 2026, month: 12 },
+  labels = [],
+  labelsByMonth = null,
+  nav = true,
+  noHeader = false,
+  truncation = []
+} = {}) => {
+  const state = { displayed: { ...displayed }, clicks: [], reads: 0 };
+  const labelsFor = (d) => (typeof labelsByMonth === 'function' ? labelsByMonth(d.year, d.month) : labels);
+  const nodes = () => {
+    const list = [];
+    const d = state.displayed;
+    const prev = addMonths(d, -1);
+    const next = addMonths(d, 1);
+    if (!noHeader) {
+      list.push(mkNode({ tag: 'BUTTON', attrs: { 'aria-label': `${MONTH_EN[d.month - 1]} ${d.year}, Jump to a specific date or date range.` } }));
+      list.push(mkNode({ tag: 'BUTTON', attrs: { 'aria-label': `${MONTH_EN[d.month - 1]} ${d.year}, select to change the month` } }));
+    }
+    if (nav) {
+      list.push(mkNode({
+        tag: 'BUTTON',
+        attrs: { 'aria-label': `Go to previous month ${MONTH_EN[prev.month - 1]} ${prev.year}` },
+        onClick: () => { state.displayed = prev; state.clicks.push('prev'); }
+      }));
+      list.push(mkNode({
+        tag: 'BUTTON',
+        attrs: { 'aria-label': `Go to next month ${MONTH_EN[next.month - 1]} ${next.year}` },
+        onClick: () => { state.displayed = next; state.clicks.push('next'); }
+      }));
+    }
+    list.push(mkNode({ tag: 'BUTTON', attrs: { 'aria-label': `Go to today ${MONTH_EN[d.month - 1]} 13, ${d.year}` } }));
+    for (const t of truncation) list.push(mkNode({ tag: 'DIV', attrs: { 'aria-label': t } }));
+    for (const label of labelsFor(d)) list.push(mkNode({ tag: 'DIV', attrs: { 'aria-label': label } }));
+    return list;
+  };
+  const doc = () => {
+    const current = nodes();
+    return {
+      querySelectorAll: (sel) => current.filter((el) => selectorMatches(el, sel)),
+      querySelector: (sel) => current.find((el) => selectorMatches(el, sel)) || null,
+      body: { innerText: '' }
+    };
+  };
+  const page = {
+    url: () => 'https://outlook.cloud.microsoft/calendar/view/month',
+    async goto() { return true; },
+    async reload() { return true; },
+    async waitForTimeout() { return true; },
+    async evaluate(fn, arg) { globalThis.document = doc(); state.reads++; return fn(arg); }
+  };
+  return { page, state, doc };
+};
+
+// Fake-Wochenansicht (kompakt, gleiche Semantik wie calendar-list.test.mjs):
+// nur was der Wochenpfad braucht, um den Coverage-Befund zu prüfen.
+const weekLabel = (mondayIso) => {
+  const a = new Date(mondayIso + 'T00:00:00');
+  const b = new Date(a.getTime() + 6 * 86400000);
+  return `${a.getDate()} ${MONTH_EN[a.getMonth()]} – ${b.getDate()} ${MONTH_EN[b.getMonth()]}, ${a.getFullYear()}`;
+};
+const buildWeekCalendar = ({ displayedMonday, events = [] }) => {
+  const state = { monday: displayedMonday, clicks: [] };
+  const nodes = () => {
+    const banner = mkNode({ tag: 'DIV', attrs: { role: 'banner' } });
+    const list = [banner];
+    list.push(mkNode({ tag: 'BUTTON', parent: banner, attrs: { 'aria-label': `${weekLabel(state.monday)}, Jump to a specific date or date range.` } }));
+    list.push(mkNode({ tag: 'BUTTON', parent: banner, attrs: { role: 'button', 'aria-label': `Go to previous week ${weekLabel(addDays(state.monday, -7))}` } }));
+    list.push(mkNode({ tag: 'BUTTON', parent: banner, attrs: { role: 'button', 'aria-label': `Go to next week ${weekLabel(addDays(state.monday, 7))}` } }));
+    for (const label of events) list.push(mkNode({ tag: 'DIV', attrs: { role: 'button', 'aria-label': label } }));
+    return list;
+  };
+  const doc = () => {
+    const current = nodes();
+    return {
+      querySelectorAll: (sel) => current.filter((el) => selectorMatches(el, sel)),
+      querySelector: (sel) => current.find((el) => selectorMatches(el, sel)) || null,
+      body: { innerText: '' }
+    };
+  };
+  const page = {
+    url: () => 'https://outlook.office.com/calendar/view/week',
+    async goto() { return true; },
+    async reload() { return true; },
+    async waitForTimeout() { return true; },
+    async evaluate(fn, arg) { globalThis.document = doc(); return fn(arg); },
+    locator(selector) {
+      return {
+        first() {
+          return {
+            async waitFor() { if (!doc().querySelectorAll(selector)[0]) throw new Error('not visible'); },
+            async click() {
+              const el = doc().querySelectorAll(selector)[0];
+              if (!el) throw new Error('not found');
+              const label = String(el.getAttribute('aria-label') || '');
+              if (/Go to next week/i.test(label)) { state.monday = addDays(state.monday, 7); state.clicks.push('next'); }
+              else if (/Go to previous week/i.test(label)) { state.monday = addDays(state.monday, -7); state.clicks.push('prev'); }
+              else state.clicks.push('other');
+            }
+          };
+        }
+      };
+    }
+  };
+  return { page, state, doc };
+};
+
+const realEnsure = browserManager.ensureContext.bind(browserManager);
+let activePage = null;
+const prevDoc = globalThis.document;
+const prevWin = globalThis.window;
+
+describe('Monatsansicht: reine Funktionen', () => {
+  test('parseMonthHeaderText: EN-Header + DE-Picker, Nav/Picker-Ziel abgelehnt', () => {
+    const en = parseMonthHeaderText('December 2026, Jump to a specific date or date range.');
+    assert.deepEqual({ year: en.year, month: en.month, startDate: en.startDate, endDate: en.endDate },
+      { year: 2026, month: 12, startDate: '2026-12-01', endDate: '2026-12-31' });
+    const de = parseMonthHeaderText('Dezember 2026, select to change the month');
+    assert.equal(de.month, 12);
+    assert.equal(de.year, 2026);
+    // Nav-Labels nennen ein ZIEL, nicht die angezeigte Ansicht.
+    assert.equal(parseMonthHeaderText('Go to next month January 2027'), null);
+    assert.equal(parseMonthHeaderText('Go to previous month November 2026'), null);
+    assert.equal(parseMonthHeaderText('Go to today December 13, 2026'), null);
+    assert.equal(parseMonthHeaderText('December 2026, Selected date December 13, 2026, Today\'s date December 13, 2026'), null);
+    assert.equal(parseMonthHeaderText('irgendein Text ohne Monat'), null);
+    assert.equal(parseMonthHeaderText(null), null);
+  });
+
+  test('monthSpan/monthIndex/monthDelta: Monats-Arithmetik inkl. Jahreswechsel', () => {
+    assert.deepEqual(monthSpan(2026, 2), { startDate: '2026-02-01', endDate: '2026-02-28' });
+    assert.deepEqual(monthSpan(2024, 2), { startDate: '2024-02-01', endDate: '2024-02-29' });
+    assert.equal(monthIndex({ year: 2026, month: 12 }), monthIndex({ year: 2027, month: 1 }) - 1);
+    assert.equal(monthDelta({ year: 2026, month: 12 }, { year: 2027, month: 2 }), 2);
+    assert.equal(monthDelta({ year: 2027, month: 2 }, { year: 2026, month: 12 }), -2);
+    assert.equal(monthDelta({ year: 2026, month: 12 }, { year: 2026, month: 12 }), 0);
+    assert.equal(monthIndex({ year: 2026, month: 13 }), null);
+  });
+
+  test('monthsBetween: inklusive Start-/Endmonat, Jahreswechsel, leere/ungültige Bereiche', () => {
+    assert.deepEqual(monthsBetween('2026-12-07', '2026-12-31'), [{ year: 2026, month: 12 }]);
+    assert.deepEqual(monthsBetween('2026-11-15', '2027-02-02'), [
+      { year: 2026, month: 11 }, { year: 2026, month: 12 },
+      { year: 2027, month: 1 }, { year: 2027, month: 2 }
+    ]);
+    assert.deepEqual(monthsBetween('2026-12-31', '2026-12-01'), []);
+    assert.deepEqual(monthsBetween('kaputt', '2026-12-01'), []);
+  });
+
+  test('verifyMonthCoverage: voll / teilweise / gar nicht / Phantom-Monat', () => {
+    const full = verifyMonthCoverage({
+      startDate: '2026-12-07', endDate: '2026-12-31',
+      renderedMonths: [{ year: 2026, month: 12 }]
+    });
+    assert.equal(full.rangeVerified, true);
+    assert.deepEqual(full.uncoveredRanges, []);
+    assert.equal(full.coveredDays, full.totalDays);
+
+    const partial = verifyMonthCoverage({
+      startDate: '2026-12-07', endDate: '2027-01-15',
+      renderedMonths: [{ year: 2026, month: 12 }]
+    });
+    assert.equal(partial.rangeVerified, false);
+    assert.deepEqual(partial.uncoveredRanges, [{ from: '2027-01-01', to: '2027-01-15' }]);
+
+    const none = verifyMonthCoverage({ startDate: '2026-12-07', endDate: '2026-12-31', renderedMonths: [] });
+    assert.equal(none.rangeVerified, false);
+    assert.deepEqual(none.uncoveredRanges, [{ from: '2026-12-07', to: '2026-12-31' }]);
+
+    // PHANTOM-MONAT: ein "gelesener" Monat, der den Zeitraum nicht berührt,
+    // deckt nichts ab (kein Coverage-Geschenk durch falsche Monatsangabe).
+    const phantom = verifyMonthCoverage({
+      startDate: '2027-03-01', endDate: '2027-03-31',
+      renderedMonths: [{ year: 2026, month: 12 }]
+    });
+    assert.equal(phantom.rangeVerified, false);
+    assert.equal(phantom.coveredDays, 0);
+    assert.deepEqual(phantom.uncoveredRanges, [{ from: '2027-03-01', to: '2027-03-31' }]);
+
+    // Zwei Lücken -> zwei Segmente (Mittelmonat fehlt).
+    const hole = verifyMonthCoverage({
+      startDate: '2026-11-01', endDate: '2027-01-31',
+      renderedMonths: [{ year: 2026, month: 11 }, { year: 2027, month: 1 }]
+    });
+    assert.equal(hole.rangeVerified, false);
+    assert.deepEqual(hole.uncoveredRanges, [{ from: '2026-12-01', to: '2026-12-31' }]);
+  });
+
+  test('missingMonths: benennt die fehlenden Monate', () => {
+    assert.deepEqual(missingMonths({
+      startDate: '2026-11-15', endDate: '2027-02-02',
+      renderedMonths: [{ year: 2026, month: 11 }, { year: 2026, month: 12 }]
+    }), [{ year: 2027, month: 1 }, { year: 2027, month: 2 }]);
+    assert.deepEqual(missingMonths({ startDate: '2026-12-01', endDate: '2026-12-31', renderedMonths: [] }),
+      [{ year: 2026, month: 12 }]);
+  });
+
+  test('resolveCalendarViewPlan: Woche vs. Monat vs. explizit', () => {
+    assert.equal(resolveCalendarViewPlan({ start: '2026-12-07', end: '2026-12-13' }).view, 'week');
+    assert.equal(resolveCalendarViewPlan({ start: '2026-12-07', end: '2026-12-31' }).view, 'month');
+    // 31.12.2026 (Do) und 05.01.2027 (Di) liegen in verschiedenen Wochen.
+    assert.equal(resolveCalendarViewPlan({ start: '2026-12-31', end: '2027-01-05' }).view, 'month');
+    // Jahreswechsel INNERHALB einer Woche bleibt der Wochenpfad.
+    assert.equal(resolveCalendarViewPlan({ start: '2026-12-31', end: '2027-01-01' }).view, 'week');
+    assert.equal(resolveCalendarViewPlan({ start: '2026-12-07', end: '2026-12-31', view: 'week' }).view, 'week');
+    assert.equal(resolveCalendarViewPlan({ start: '2026-12-07', end: '2026-12-13', view: 'month' }).view, 'month');
+    assert.throws(() => resolveCalendarViewPlan({ start: '2026-12-07', end: '2026-12-13', view: 'quarter' }), /view/i);
+    assert.match(buildCalendarMonthUrl('d-velop.de'), /\/calendar\/view\/month\?realm=d-velop\.de/);
+  });
+
+  test('dedupeEventSlots: parallele Termine mit gleichem Zeitfenster bleiben erhalten', () => {
+    const slots = [
+      { date: '2026-12-07', start: '14:00', end: '15:00', title: 'Austausch', allDay: false },
+      { date: '2026-12-07', start: '14:00', end: '15:00', title: 'Stadt Hörstel', allDay: false },
+      { date: '2026-12-07', start: '14:00', end: '15:00', title: 'Austausch', allDay: false }
+    ];
+    const out = dedupeEventSlots(slots);
+    assert.equal(out.length, 2, 'zwei unterschiedliche Titel, das exakte Duplikat fliegt raus');
+    assert.deepEqual(out.map((s) => s.title).sort(), ['Austausch', 'Stadt Hörstel']);
+  });
+});
+
+describe('Monatsansicht: OwaClient.listCalendarEvents({view:"month"})', () => {
+  before(() => {
+    browserManager.ensureContext = async () => ({ page: activePage, context: {} });
+    browserManager.resetForTest();
+    globalThis.window = { getComputedStyle: () => ({ display: 'block', visibility: 'visible', position: 'static' }) };
+  });
+  after(() => {
+    browserManager.ensureContext = realEnsure;
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  });
+
+  const run = async (cal, args) => {
+    activePage = cal.page;
+    const client = new OwaClient();
+    return client.listCalendarEvents(args);
+  };
+
+  test('bereits gerenderter Monat: alle Termine mit Datum, Zeit, Status, Ganztag', async () => {
+    const cal = buildMonthCalendar({
+      displayed: { year: 2026, month: 12 },
+      labels: [
+        'TeamSync, 10:00 to 11:00, Tuesday, December 1, 2026, Busy',
+        'Block, 13:00 to 18:30, Wednesday, December 2, 2026, Busy, Recurring event',
+        'Urlaub, all day event, Friday, December 4, 2026, Free',
+        'Working location, all day event, Thursday, December 3, 2026',
+        'TeamSync, 10:00 to 11:00, Tuesday, December 1, 2026, Busy'
+      ]
+    });
+    const res = await run(cal, { start: '2026-12-01', end: '2026-12-31' });
+    assert.equal(res.status, 'ok', JSON.stringify(res).slice(0, 400));
+    assert.equal(res.view, 'month');
+    assert.equal(res.rangeVerified, true, 'ganzer Monat gelesen');
+    assert.equal(res.weekVerified, true, 'Legacy-Feld spiegelt rangeVerified');
+    assert.equal(res.dataQuality, 'verified');
+    assert.deepEqual(res.renderedMonths.map((m) => `${m.year}-${m.month}`), ['2026-12']);
+    assert.equal(res.count, 3, 'Pseudo-Slot + exaktes Duplikat entfernt');
+    const titles = res.events.map((e) => e.title).sort();
+    assert.deepEqual(titles, ['Block', 'TeamSync', 'Urlaub']);
+    const urlaub = res.events.find((e) => e.title === 'Urlaub');
+    assert.equal(urlaub.allDay, true);
+    assert.equal(urlaub.status, 'free');
+    assert.equal(res.state === undefined, true);
+    assert.deepEqual(cal.state.clicks, [], 'kein Klick nötig — Zielmonat war bereits gerendert');
+  });
+
+  test('Mehrere Monate: navigiert verifiziert und sammelt beide Monate', async () => {
+    const labelsByMonth = (year, month) => {
+      if (year === 2026 && month === 11) return ['Nov Termin, 09:00 to 10:00, Friday, November 27, 2026, Busy'];
+      if (year === 2026 && month === 12) return ['Dez Termin, 09:00 to 10:00, Friday, December 4, 2026, Busy'];
+      return [];
+    };
+    const cal = buildMonthCalendar({ displayed: { year: 2026, month: 11 }, labelsByMonth });
+    const res = await run(cal, { start: '2026-11-20', end: '2026-12-10', view: 'month' });
+    assert.equal(res.status, 'ok', JSON.stringify(res).slice(0, 400));
+    assert.equal(res.rangeVerified, true);
+    assert.deepEqual(res.renderedMonths.map((m) => `${m.year}-${m.month}`), ['2026-11', '2026-12']);
+    assert.deepEqual(cal.state.clicks, ['next'], 'genau ein verifizierter Monatsschritt');
+    assert.deepEqual(res.events.map((e) => e.title), ['Nov Termin', 'Dez Termin']);
+    assert.equal(res.count, 2);
+    // Nachbarschafts-Termine (Nov 27 in der Dezember-Ansicht) dürfen NICHT
+    // doppelt zählen — Label-Dedupe greift monatsübergreifend.
+    assert.equal(res.count, 2);
+  });
+
+  test('Monatswechsel rückwärts (Phantom-Monat): Header wird gegengeprüft', async () => {
+    const labelsByMonth = (year, month) => (year === 2026 && month === 10
+      ? ['Okt Termin, 09:00 to 10:00, Monday, October 5, 2026, Busy']
+      : ['Falscher Monat, 09:00 to 10:00, Monday, December 7, 2026, Busy']);
+    const cal = buildMonthCalendar({ displayed: { year: 2026, month: 12 }, labelsByMonth });
+    const res = await run(cal, { start: '2026-10-01', end: '2026-10-31', view: 'month' });
+    assert.equal(res.rangeVerified, true);
+    assert.deepEqual(cal.state.clicks, ['prev', 'prev'], 'zwei Monate zurück, jeder Schritt verifiziert');
+    assert.deepEqual(res.events.map((e) => e.title), ['Okt Termin']);
+    assert.deepEqual(res.renderedMonths.map((m) => m.month), [10]);
+  });
+
+  test('kein Rendering / Header unlesbar: ehrlich rangeVerified:false + Lücke, kein Throw', async () => {
+    const cal = buildMonthCalendar({ noHeader: true, labels: ['Geist, 09:00 to 10:00, Monday, December 7, 2026, Busy'] });
+    const res = await run(cal, { start: '2026-12-07', end: '2026-12-31', view: 'month' });
+    assert.equal(res.status, 'ok');
+    assert.equal(res.view, 'month');
+    assert.equal(res.rangeVerified, false);
+    assert.deepEqual(res.uncoveredRanges, [{ from: '2026-12-07', to: '2026-12-31' }]);
+    assert.deepEqual(res.renderedMonths, []);
+    assert.deepEqual(res.missingMonths, [{ year: 2026, month: 12 }]);
+    assert.equal(res.count, 0, 'ohne verifizierten Monat keine Termine (keine Phantom-Daten)');
+    assert.match(res.note, /NICHT vollständig abgedeckt/);
+    assert.match(res.note, /month-header-unreadable/);
+  });
+
+  test('Zielmonat nicht erreichbar (keine Nav-Buttons): Lücke wird benannt', async () => {
+    const cal = buildMonthCalendar({ displayed: { year: 2026, month: 12 }, nav: false });
+    const res = await run(cal, { start: '2027-02-01', end: '2027-02-28', view: 'month' });
+    assert.equal(res.status, 'ok');
+    assert.equal(res.rangeVerified, false);
+    assert.deepEqual(res.uncoveredRanges, [{ from: '2027-02-01', to: '2027-02-28' }]);
+    assert.match(res.note, /nav-button-missing/);
+  });
+
+  test('"+N more"-Truncation: wird erkannt und drückt rangeVerified auf false', async () => {
+    const cal = buildMonthCalendar({
+      displayed: { year: 2026, month: 12 },
+      labels: ['TeamSync, 10:00 to 11:00, Tuesday, December 1, 2026, Busy'],
+      truncation: ['2 more events']
+    });
+    const res = await run(cal, { start: '2026-12-01', end: '2026-12-31', view: 'month' });
+    assert.equal(res.rangeVerified, false, 'Truncation ist ein Verifikations-Abstrich');
+    assert.equal(res.truncationMarkers.length, 1);
+    assert.match(res.note, /Aufklapper/);
+    assert.ok(res.count >= 1, 'die sichtbaren Termine bleiben erhalten');
+  });
+
+  test('view:"auto" wählt bei Mehrwochen-Zeiträumen die Monatsansicht', async () => {
+    const cal = buildMonthCalendar({ displayed: { year: 2026, month: 12 }, labels: [] });
+    const res = await run(cal, { start: '2026-12-07', end: '2026-12-31' });
+    assert.equal(res.view, 'month');
+    assert.equal(res.rangeVerified, true);
+  });
+
+  test('mehr Monate als das Cap: Rest wird als fehlend gemeldet', async () => {
+    const cal = buildMonthCalendar({ displayed: { year: 2026, month: 1 }, labels: [] });
+    const res = await run(cal, { start: '2026-01-01', end: '2026-06-30', view: 'month' });
+    assert.equal(res.monthsRequested, 6);
+    assert.equal(res.monthsRead, 4);
+    assert.equal(res.rangeVerified, false);
+    assert.deepEqual(res.uncoveredRanges, [{ from: '2026-05-01', to: '2026-06-30' }]);
+    assert.match(res.note, /maximal 4/);
+  });
+});
+
+describe('Wochenpfad: Mehrwochen-Zeiträume sind ehrlich unvollständig', () => {
+  before(() => {
+    browserManager.ensureContext = async () => ({ page: activePage, context: {} });
+    browserManager.resetForTest();
+    globalThis.window = { getComputedStyle: () => ({ display: 'block', visibility: 'visible', position: 'static' }) };
+  });
+  after(() => {
+    browserManager.ensureContext = realEnsure;
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  });
+
+  test('07.–31.12. mit view:"week": nur 07.–13.12. gelesen, Lücke wird benannt', async () => {
+    const cal = buildWeekCalendar({
+      displayedMonday: '2026-12-07',
+      events: ['TeamSync, 10:00 to 11:00, Monday, December 7, 2026, Busy']
+    });
+    activePage = cal.page;
+    const client = new OwaClient();
+    const res = await client.listCalendarEvents({ start: '2026-12-07', end: '2026-12-31', view: 'week' });
+    assert.equal(res.status, 'ok');
+    assert.equal(res.view, 'week');
+    assert.equal(res.rangeVerified, false, 'der eigentliche Fehler: Teilmenge wurde als Erfolg gemeldet');
+    assert.deepEqual(res.uncoveredRanges, [{ from: '2026-12-14', to: '2026-12-31' }]);
+    assert.equal(res.count, 1);
+    assert.match(res.note, /NICHT gelesen/);
+    assert.equal(res.weekVerified, true, 'die gerenderte Woche selbst ist verifiziert');
+  });
+});
