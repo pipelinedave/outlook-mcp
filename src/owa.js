@@ -498,6 +498,208 @@ export function buildCalendarWeekUrl(realm, iso) {
   return `https://outlook.office.com/calendar/view/week?${realmParam}startdate=${iso}`;
 }
 
+// Baut die URL der OWA-Kalender-MONATSANSICHT.
+//
+// Live-Befund 13.12.2026 (read-only Sonden): Der `startdate`-Parameter wird von
+// der Monatsansicht EBENSO wenig befolgt wie von der Wochenansicht (Aufruf mit
+// startdate=2026-07-01 rendert weiter Dezember 2026). Die URL dient daher nur
+// dazu, die Monatsansicht ÜBERHAUPT zu öffnen — navigiert wird danach
+// ausschliesslich über die Monats-Nav-Buttons mit Header-Verifikation.
+export function buildCalendarMonthUrl(realm) {
+  const realmParam = realm ? `realm=${encodeURIComponent(realm)}&` : '';
+  return `https://outlook.office.com/calendar/view/month?${realmParam}`;
+}
+
+// ---------------------------------------------------------------------------
+// Monatsansicht: Datums-Arithmetik + Coverage-Verifikation (reine Funktionen)
+// ---------------------------------------------------------------------------
+// Die Monatsansicht liefert die Termine eines ganzen Monats in EINEM Render.
+// Damit wird "beliebige Zeiträume lesen" möglich, ohne Woche für Woche zu
+// klicken. Die Ehrlichkeits-Garantie bleibt dieselbe wie in der Wochenansicht:
+// es wird NIE behauptet, ein Zeitraum sei vollständig gelesen, wenn er es
+// nicht ist (`rangeVerified` + `uncoveredRanges` statt stiller Teilmengen).
+
+// Verankert Monat+Jahr als linearen Index (Jahr*12 + Monat-1) — damit ist ein
+// Monatsabstand eine einfache Subtraktion.
+export function monthIndex({ year, month } = {}) {
+  const y = Number(year);
+  const m = Number(month);
+  if (!Number.isFinite(y) || !Number.isFinite(m) || m < 1 || m > 12) return null;
+  return y * 12 + (m - 1);
+}
+
+// Monatsabstand von `from` nach `to` (positiv = in die Zukunft).
+export function monthDelta(from, to) {
+  const a = monthIndex(from);
+  const b = monthIndex(to);
+  if (a === null || b === null) return null;
+  return b - a;
+}
+
+// Erster/letzter Tag eines Monats als ISO 'YYYY-MM-DD'.
+export function monthSpan(year, month) {
+  const y = Number(year);
+  const m = Number(month);
+  if (!Number.isFinite(y) || !Number.isFinite(m) || m < 1 || m > 12) return null;
+  return {
+    startDate: toIsoDate(new Date(y, m - 1, 1)),
+    endDate: toIsoDate(new Date(y, m, 0))
+  };
+}
+
+// Zerlegt einen (normalisierten) ISO-Bereich in die berührten Monate —
+// aufsteigend, inklusive Start- und Endmonat.
+export function monthsBetween(startIso, endIso) {
+  const s = String(startIso || '').slice(0, 10);
+  const e = String(endIso || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s) || !/^\d{4}-\d{2}-\d{2}$/.test(e)) return [];
+  if (s > e) return []; // umgedrehter Bereich -> keine Monate
+  const sy = parseInt(s.slice(0, 4), 10);
+  const sm = parseInt(s.slice(5, 7), 10);
+  const ey = parseInt(e.slice(0, 4), 10);
+  const em = parseInt(e.slice(5, 7), 10);
+  if (!(sm >= 1 && sm <= 12 && em >= 1 && em <= 12)) return [];
+  const startKey = sy * 12 + (sm - 1);
+  const endKey = ey * 12 + (em - 1);
+  const out = [];
+  // Sicherheits-Cap (60 Monate = 5 Jahre) — kein unbegrenzter Lauf bei Tippfehlern.
+  for (let key = startKey; key <= endKey && out.length < 60; key++) {
+    out.push({ year: Math.floor(key / 12), month: (key % 12) + 1 });
+  }
+  return out;
+}
+
+// Ein ISO-Datum um n Tage verschieben (DST-sicher über lokale Datums-Arithmetik).
+export function addIsoDays(isoDate, days) {
+  const s = String(isoDate || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+  const d = new Date(parseInt(s.slice(0, 4), 10), parseInt(s.slice(5, 7), 10) - 1, parseInt(s.slice(8, 10), 10));
+  d.setDate(d.getDate() + Number(days || 0));
+  return toIsoDate(d);
+}
+
+// Liste aller ISO-Tage in [startDate, endDate] (inklusive).
+// DST-sicher: iteriert über LOKALE Datums-Arithmetik (setDate), NICHT über
+// `+ 86400000 ms` — sonst verschiebt die Zeitumstellung die Tagesgrenzen
+// (Live-Test-Fund: 31.03. und der letzte Tag fielen aus der Abdeckung).
+export function isoDayList(startDate, endDate) {
+  const s = String(startDate || '').slice(0, 10);
+  const e = String(endDate || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s) || !/^\d{4}-\d{2}-\d{2}$/.test(e) || s > e) return [];
+  const out = [];
+  const cur = new Date(parseInt(s.slice(0, 4), 10), parseInt(s.slice(5, 7), 10) - 1, parseInt(s.slice(8, 10), 10));
+  const end = new Date(parseInt(e.slice(0, 4), 10), parseInt(e.slice(5, 7), 10) - 1, parseInt(e.slice(8, 10), 10));
+  while (cur <= end && out.length < 4000) {
+    out.push(toIsoDate(cur));
+    cur.setDate(cur.getDate() + 1);
+  }
+  return out;
+}
+
+// Parst den ANGEZEIGTEN Monats-Header der OWA-Monatsansicht.
+// Erkannte Formen (Live-Belege 13.12.2026):
+//   "December 2026, Jump to a specific date or date range."   (angezeigter Header)
+//   "Dezember 2026, select to change the month"               (Monats-Picker)
+// NICHT als Header akzeptiert: Monats-Navigation ("Go to next month January
+// 2027"), "Go to today …" und der Datums-Picker mit "Selected date …" — diese
+// beschreiben ein ZIEL, nicht die angezeigte Ansicht (gleiche Fehlerklasse wie
+// die Wochen-Nav-Labels, siehe WEEK_NAV_LABEL_PATTERNS).
+export function parseMonthHeaderText(text) {
+  if (!text) return null;
+  const t = String(text).replace(/\s+/g, ' ').trim();
+  if (!t) return null;
+  if (/\bgo to\b/i.test(t)) return null;
+  if (/\bselected date\b/i.test(t)) return null;
+  const m = t.match(/([A-Za-zäöüÄÖÜß]{3,})\.?\s+(\d{4})/);
+  if (!m) return null;
+  const monthIdx = MONTH_NAMES[m[1].toLowerCase()];
+  if (monthIdx === undefined) return null;
+  const year = parseInt(m[2], 10);
+  if (!(year >= 1970 && year <= 2200)) return null;
+  const span = monthSpan(year, monthIdx + 1);
+  return { text: t.slice(0, 200), year, month: monthIdx + 1, startDate: span.startDate, endDate: span.endDate };
+}
+
+// Verifiziert, ob der angefragte Zeitraum von den TATSÄCHLICH verifizierten
+// Monaten vollständig abgedeckt ist — und benennt die Lücken.
+// Das ist die Antwort auf den eigentlichen Fehler (stille Teilmengen): statt
+// "nur die gerenderte Woche" zurückzugeben und Erfolg zu behaupten, wird die
+// Abdeckung tageweise geprüft und jede Lücke als Segment ausgewiesen.
+// Rückgabe: { rangeVerified, coveredDays, totalDays, coveredRanges, uncoveredRanges }
+export function verifyMonthCoverage({ startDate, endDate, renderedMonths = [] } = {}) {
+  const s = String(startDate || '').slice(0, 10);
+  const e = String(endDate || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s) || !/^\d{4}-\d{2}-\d{2}$/.test(e) || s > e) {
+    return { rangeVerified: false, coveredDays: 0, totalDays: 0, coveredRanges: [], uncoveredRanges: [] };
+  }
+  const covered = new Set();
+  for (const rm of renderedMonths || []) {
+    const span = (rm && rm.startDate && rm.endDate)
+      ? { startDate: rm.startDate, endDate: rm.endDate }
+      : monthSpan(rm && rm.year, rm && rm.month);
+    if (!span) continue;
+    for (const day of isoDayList(span.startDate, span.endDate)) covered.add(day);
+  }
+  const uncoveredRanges = [];
+  const coveredRanges = [];
+  let openUncovered = null;
+  let openCovered = null;
+  let totalDays = 0;
+  let coveredDays = 0;
+  for (const day of isoDayList(s, e)) {
+    totalDays++;
+    if (covered.has(day)) {
+      coveredDays++;
+      if (openUncovered) { uncoveredRanges.push({ from: openUncovered.from, to: openUncovered.to }); openUncovered = null; }
+      if (!openCovered) openCovered = { from: day, to: day }; else openCovered.to = day;
+    } else {
+      if (openCovered) { coveredRanges.push(openCovered); openCovered = null; }
+      if (!openUncovered) openUncovered = { from: day, to: day }; else openUncovered.to = day;
+    }
+  }
+  if (openCovered) coveredRanges.push(openCovered);
+  if (openUncovered) uncoveredRanges.push({ from: openUncovered.from, to: openUncovered.to });
+  return {
+    rangeVerified: totalDays > 0 && uncoveredRanges.length === 0,
+    coveredDays,
+    totalDays,
+    coveredRanges,
+    uncoveredRanges
+  };
+}
+
+// Monate im Bereich, die NICHT von `renderedMonths` abgedeckt sind (für die
+// präzise Lücken-Meldung "welcher Monat fehlt").
+export function missingMonths({ startDate, endDate, renderedMonths = [] } = {}) {
+  const wanted = monthsBetween(startDate, endDate);
+  const have = new Set((renderedMonths || []).map((rm) => monthIndex(rm)).filter((k) => k !== null));
+  return wanted.filter((w) => !have.has(monthIndex(w)));
+}
+
+// Plant den Lesepfad für outlook_list_calendar_events (reine Funktion):
+//   'week'  — Zeitraum liegt in EINER Kalenderwoche (bisheriges Verhalten)
+//   'month' — Zeitraum geht über die Woche hinaus (Monatsansicht)
+// Explizite view-Overrides ('week'/'month') gewinnen immer. 'auto' wählt die
+// Wochenansicht nur, wenn die Anfrage wirklich in eine Woche passt.
+export function resolveCalendarViewPlan({ start, end, view = 'auto' } = {}) {
+  const startDate = String(normalizeCalendarDate(start) || start || '').slice(0, 10);
+  const endDate = String(normalizeCalendarDate(end) || end || '').slice(0, 10);
+  const chosen = String(view || 'auto').toLowerCase();
+  if (!['auto', 'week', 'month'].includes(chosen)) {
+    throw new Error(`Parameter "view" muss "auto", "week" oder "month" sein (erhalten: "${view}").`);
+  }
+  const valid = /^\d{4}-\d{2}-\d{2}$/.test(startDate) && /^\d{4}-\d{2}-\d{2}$/.test(endDate);
+  const sameWeek = valid
+    && mondayOfIsoDate(startDate) !== null
+    && mondayOfIsoDate(startDate) === mondayOfIsoDate(endDate);
+  const months = valid ? monthsBetween(startDate, endDate) : [];
+  if (chosen === 'month') return { view: 'month', reason: 'explicit', startDate, endDate, sameWeek, months };
+  if (chosen === 'week') return { view: 'week', reason: 'explicit', startDate, endDate, sameWeek, months };
+  if (!valid) return { view: 'week', reason: 'invalid-range-defer-to-week', startDate, endDate, sameWeek: false, months: [] };
+  if (sameWeek) return { view: 'week', reason: 'single-week', startDate, endDate, sameWeek, months };
+  return { view: 'month', reason: 'multi-week', startDate, endDate, sameWeek, months };
+}
+
 // Liefert den Montag (OWA beginnt die Woche montags) der Woche, die das
 // ISO-Datum (z.B. "2026-11-19" oder "2026-11-19T14:00:00") enthält.
 // Rückgabe: ISO-String 'YYYY-MM-DD'. Ungültige Eingaben -> null.
@@ -2221,6 +2423,158 @@ export function isHeaderReadVerified(rendered) {
   );
 }
 
+// ===========================================================================
+// Monatsansicht-Lesepfad (neu 13.12.2026): DOM-Zugriff + Navigation
+// ===========================================================================
+// Live-Befunde (read-only Sonden gegen den echten Firmenkalender):
+//  - Monatsansicht: https://outlook.office.com/calendar/view/month
+//  - Angezeigter Header: "December 2026, Jump to a specific date or date range."
+//    (bzw. Picker "December 2026, select to change the month")
+//  - Monats-Navigation: Buttons mit aria-label "Go to previous month November
+//    2026" / "Go to next month January 2027"; der Klick wechselt den Monat
+//    (live verifiziert), der startdate-Parameter wirkt NICHT.
+//  - Termin-Chips tragen wie in der Wochenansicht VOLLE Labels inkl. Datum:
+//    "Block, 13:00 to 18:30, Wednesday, December 2, 2026, Busy, Recurring event"
+//    -> parseEventLabel() ist 1:1 wiederverwendbar, keine Geometrie nötig.
+//  - Ein Monats-Render enthält auch Termine der angrenzenden Gittertage
+//    (z. B. 30.11. in der Dezember-Ansicht) — die werden mitgenommen, aber die
+//    Coverage-Aussage bezieht sich konservativ auf den VERIFIZIERTEN Monat.
+
+export const MONTH_VIEW_TOTAL_BUDGET_MS = 55000;
+export const MONTH_CLICK_RENDER_WAIT_MS = 4500;
+export const MONTH_VIEW_MAX_MONTHS = 4;
+export const MONTH_VIEW_MAX_CLICKS = 13;
+
+// Liest den angezeigten Monat der OWA-Monatsansicht.
+// Rückgabe: { text, year, month, startDate, endDate, source } —
+// source 'displayed-header' (Jump-Label) wird gegenüber 'month-picker'
+// (select-to-change-Label) bevorzugt; alle Felder null, wenn nichts lesbar war.
+export async function readRenderedMonthView(page) {
+  const collected = await page.evaluate(() => {
+    const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+    const out = { headers: [], pickers: [], collectError: null };
+    try {
+      for (const el of document.querySelectorAll('[aria-label]')) {
+        const t = norm(el.getAttribute && el.getAttribute('aria-label'));
+        if (!t) continue;
+        if (/jump to a specific date/i.test(t)) out.headers.push(t.slice(0, 200));
+        else if (/select to change the month/i.test(t)) out.pickers.push(t.slice(0, 200));
+      }
+    } catch (e) {
+      out.collectError = String((e && e.message) || e).slice(0, 160);
+    }
+    return out;
+  });
+  const pick = (list, source) => {
+    for (const text of list || []) {
+      const parsed = parseMonthHeaderText(text);
+      if (parsed) return { ...parsed, source };
+    }
+    return null;
+  };
+  const displayed = pick(collected && collected.headers, 'displayed-header')
+    || pick(collected && collected.pickers, 'month-picker');
+  if (displayed) return displayed;
+  return {
+    text: null, year: null, month: null, startDate: null, endDate: null,
+    source: null,
+    readError: (collected && collected.collectError) || 'no-displayed-month-header'
+  };
+}
+
+// Sammelt ALLE Termin-Labels der Monatsansicht (dokumentweite [aria-label]-Suche).
+// Die Labels enthalten das volle Datum, deshalb genügt der Attribut-Scan — es
+// wird KEINE Geometrie und kein Struktur-Census gebraucht (anders als in der
+// Wochenansicht). truncationMarkers sammelt "+N more"/"weitere Termine"-
+// Hinweise: OWA kann an sehr dichten Tagen Termine hinter einem Aufklapper
+// verstecken; das wird erkannt und im Ergebnis ehrlich als Verifikations-
+// Abstrich gemeldet.
+export async function collectMonthCalendarLabels(page, { max = 400 } = {}) {
+  return page.evaluate(({ pats, maxLabels }) => {
+    const re = {};
+    for (const k of Object.keys(pats)) re[k] = new RegExp(pats[k], 'i');
+    const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+    const labels = [];
+    const seen = new Set();
+    const truncationMarkers = [];
+    for (const el of document.querySelectorAll('[aria-label]')) {
+      const t = norm(el.getAttribute && el.getAttribute('aria-label'));
+      if (!t) continue;
+      if (/\bmore events?\b|\bweitere termine\b/i.test(t) || /^\+\s*\d+\b/.test(t)) {
+        if (truncationMarkers.length < 8) truncationMarkers.push(t.slice(0, 100));
+        continue;
+      }
+      const isEvent = re.timeRange.test(t) || re.allDay.test(t);
+      if (!isEvent) continue;
+      // Ein Label ohne Datum ist für den Parser wertlos (gleiche Regel wie in
+      // der Wochenansicht) — es zählt nicht als gefundener Termin.
+      if (!re.dateish.test(t)) continue;
+      if (seen.has(t)) continue;
+      seen.add(t);
+      labels.push(t);
+      if (labels.length >= maxLabels) break;
+    }
+    return { labels, truncationMarkers, collectError: null };
+  }, { pats: EVENT_LABEL_PATTERNS, maxLabels: max });
+}
+
+// Klickt den Monats-Navigations-Button (previous|next) der OWA-Monatsansicht.
+// Rückgabe: true, wenn ein passender Button gefunden und geklickt wurde.
+export async function clickMonthNavButton(page, direction) {
+  const dir = direction === 'previous' ? 'previous' : 'next';
+  return page.evaluate((d) => {
+    const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+    const re = new RegExp(`go to ${d} month`, 'i');
+    for (const el of document.querySelectorAll('[aria-label]')) {
+      const al = norm(el.getAttribute && el.getAttribute('aria-label'));
+      if (re.test(al)) {
+        try { el.click(); return true; } catch (e) { return false; }
+      }
+    }
+    return false;
+  }, dir);
+}
+
+// Navigiert die Monatsansicht verifiziert zum Zielmonat.
+// Nach JEDEM Klick wird der angezeigte Header neu gelesen — nur ein Schritt von
+// genau ±1 Monat in die geklickte Richtung gilt als bewiesen. Alles andere
+// (Header unlesbar, Klick ohne Wirkung, Sprung > 1 Monat) bricht EHRLICH ab und
+// liefert verified:false mit Grund; es wird kein Monat als gelesen behauptet.
+export async function navigateToMonthView(page, target, {
+  readMonth = () => readRenderedMonthView(page),
+  clickMonth = (dir) => clickMonthNavButton(page, dir),
+  sleep = (ms) => page.waitForTimeout(ms),
+  clickWaitMs = MONTH_CLICK_RENDER_WAIT_MS,
+  maxClicks = MONTH_VIEW_MAX_CLICKS,
+  budgetMs = 30000,
+  now = () => Date.now()
+} = {}) {
+  const deadline = now() + Math.max(0, budgetMs);
+  let displayed = await readMonth();
+  const clicks = [];
+  if (!displayed || !displayed.startDate) {
+    return { verified: false, status: 'month-header-unreadable', displayed: displayed || null, clicks };
+  }
+  for (let i = 0; i < maxClicks; i++) {
+    const delta = monthDelta(displayed, target);
+    if (delta === null) return { verified: false, status: 'invalid-target', displayed, clicks };
+    if (delta === 0) return { verified: true, status: 'reached', displayed, clicks };
+    if (now() >= deadline) return { verified: false, status: 'budget', displayed, clicks };
+    const direction = delta > 0 ? 'next' : 'previous';
+    const clicked = await clickMonth(direction);
+    clicks.push(direction);
+    if (!clicked) return { verified: false, status: 'nav-button-missing', displayed, clicks };
+    await sleep(clickWaitMs);
+    const after = await readMonth();
+    if (!after || !after.startDate) return { verified: false, status: 'after-click-unreadable', displayed: after || displayed, clicks };
+    const step = monthDelta(displayed, after);
+    const want = direction === 'next' ? 1 : -1;
+    if (step !== want) return { verified: false, status: 'click-unverified', displayed: after, clicks };
+    displayed = after;
+  }
+  return { verified: false, status: 'max-clicks', displayed, clicks };
+}
+
 // ---------------------------------------------------------------------------
 // Runde 2 (Live-Befund 05.11.2026, Befund 3): Die aktuelle Woche hatte 8
 // Events (inhaltlich PASS), aber dataQuality unverified — die Navigation
@@ -3839,6 +4193,64 @@ export function dedupeBusySlots(slots) {
     }
   }
   return Array.from(byKey.values());
+}
+
+// Titel-bewusste Dedupe für Terminlisten (Monatsansicht, 13.12.2026).
+// Anders als dedupeBusySlots (Belegungssicht: gleicher Tag + Zeitfenster = EIN
+// Slot) dürfen hier zwei UNTERSCHIEDLICHE Termine mit identischem Zeitfenster
+// nicht verschmelzen — ein Briefing, das einen von zwei parallelen Terminen
+// verschluckt, wäre genau die Art stiller Teilmenge, die dieses Tool beseitigt.
+// Dedupliziert wird deshalb über Datum + Zeitfenster + normalisierten Titel.
+export function dedupeEventSlots(slots = []) {
+  const byKey = new Map();
+  for (const slot of slots) {
+    if (!slot || !slot.date) continue;
+    const timeKey = slot.allDay ? 'allday' : `${slot.start}-${slot.end}`;
+    const titleKey = normalizeBodyForCompare(slot.title).toLowerCase();
+    const key = `${slot.date}|${timeKey}|${titleKey}`;
+    if (!byKey.has(key)) byKey.set(key, slot);
+  }
+  return Array.from(byKey.values());
+}
+
+// Baut aus rohen OWA-Event-Labels die Terminliste im angefragten Zeitraum.
+// Gemeinsamer Pfad für Wochen- und Monatsansicht (identische Parsing-,
+// Pseudo-Slot- und Status-Regeln), damit beide Ansichten dieselbe Semantik
+// liefern. `dedupeMode` 'time' = dedupeBusySlots (Wochenansicht, Bestand),
+// 'title' = dedupeEventSlots (Monatsansicht, verliert keine Paralleltermine).
+export function buildEventListFromLabels({
+  labels = [],
+  defaultYear = new Date().getFullYear(),
+  startMs = null,
+  endMs = null,
+  dedupeMode = 'time'
+} = {}) {
+  const seen = new Set();
+  const parsed = [];
+  for (const label of labels || []) {
+    if (seen.has(label)) continue;
+    seen.add(label);
+    const slot = parseEventLabel(label, defaultYear);
+    if (!slot) continue;
+    if (isWorkLocationPseudoSlot(slot.title)) continue;
+    slot.status = classifyEventStatus(label);
+    parsed.push(slot);
+  }
+  const deduped = dedupeMode === 'title' ? dedupeEventSlots(parsed) : dedupeBusySlots(parsed);
+
+  let filtered = deduped;
+  if (startMs !== null && endMs !== null) {
+    filtered = deduped.filter((slot) => {
+      const dayStartMs = new Date(`${slot.date}T00:00:00`).getTime();
+      const s = slot.allDay ? dayStartMs : new Date(`${slot.date}T${slot.start}:00`).getTime();
+      const e = slot.allDay ? dayStartMs + 86400000 : new Date(`${slot.date}T${slot.end}:00`).getTime();
+      return s < endMs && e > startMs;
+    });
+  }
+  filtered.sort((a, b) =>
+    `${a.date}T${a.start || '00:00'}`.localeCompare(`${b.date}T${b.start || '00:00'}`)
+  );
+  return { events: filtered, parsedCount: parsed.length, labelCount: seen.size };
 }
 
 // Partitioniert Slots in "im angefragten Range [rangeStartMs, rangeEndMs)" und
@@ -6287,8 +6699,45 @@ export class OwaClient {
   //    gelesen wurden; sonst wird das ehrlich als unzuverlaessig ausgewiesen.
   //  - Pseudo-Slots (Arbeitsort, "(ohne Titel)", URLs) werden entfernt.
   //  - timespanText nennt den angefragten Zeitraum als Vorlage fuer Briefings.
+  //
+  // VIEW-WAHL (13.12.2026): 'auto' (Default) = Wochenansicht, solange der
+  // Zeitraum in EINER Kalenderwoche liegt — sonst Monatsansicht (beliebige
+  // Zeiträume lesbar). 'week' erzwingt die Wochenansicht (Verhalten wie vor
+  // 13.12.), 'month' die Monatsansicht. In auto wird zusätzlich auf die
+  // Monatsansicht zurückgefallen, wenn der Wochenpfad die Zielwoche nicht
+  // verifizieren kann (statt mit einem Fehler abzubrechen).
   // ===========================================================================
-  async listCalendarEvents({ start, end } = {}) {
+  async listCalendarEvents({ start, end, view = 'auto' } = {}) {
+    if (!start || !end) {
+      throw new Error('Parameter "start" und "end" sind erforderlich.');
+    }
+    let plan = resolveCalendarViewPlan({ start, end, view });
+    if (plan.view === 'month') {
+      return this._listCalendarEventsMonth({ start, end, plan });
+    }
+    try {
+      return await this._listCalendarEventsWeek({ start, end, plan });
+    } catch (e) {
+      const autoFallback = String(view || 'auto').toLowerCase() === 'auto'
+        && /zeigt nicht die angefragte Woche/i.test(String((e && e.message) || ''));
+      if (!autoFallback) throw e;
+      // Ehrlicher Fallback: der Wochenpfad konnte die Woche nicht beweisen.
+      // Die Monatsansicht liest denselben Zeitraum und meldet ihre eigene
+      // Verifikation (rangeVerified) — nichts wird beschönigt.
+      plan = { ...plan, view: 'month', reason: 'week-path-fallback' };
+      const res = await this._listCalendarEventsMonth({ start, end, plan });
+      res.weekPathFallback = { reason: (e && e.message || '').slice(0, 300) };
+      res.note += ' HINWEIS: Wochenansicht konnte die Zielwoche nicht verifizieren — ';
+      res.note += 'Fallback auf die Monatsansicht.';
+      return res;
+    }
+  }
+
+  // Wochen-Pfad (Verhalten wie vor 13.12.2026). Liefert NUR die gerenderte
+  // Woche — bei Zeiträumen über die Woche hinaus wird das jetzt ehrlich als
+  // rangeVerified:false mit fehlenden Teilbereichen gemeldet (vorher: stille
+  // Teilmenge = der eigentliche Fehler).
+  async _listCalendarEventsWeek({ start, end, plan = null } = {}) {
     if (!start || !end) {
       throw new Error('Parameter "start" und "end" sind erforderlich.');
     }
@@ -6529,45 +6978,54 @@ export class OwaClient {
     const eventElementsFound = eventCollection.eventElementsFound;
     const dataQuality = resolveDataQuality({ weekVerified, eventElementsFound });
 
-    const seen = new Set();
-    const parsed = [];
-    for (const label of eventCollection.labels) {
-      if (seen.has(label)) continue;
-      seen.add(label);
-      const slot = parseEventLabel(label, defaultYear);
-      if (!slot) continue;
-      if (isWorkLocationPseudoSlot(slot.title)) continue;
-      slot.status = classifyEventStatus(label);
-      parsed.push(slot);
-    }
-    const deduped = dedupeBusySlots(parsed);
-
     // Alle Events im angefragten Zeitraum behalten (auch 'free'/Ganztag):
-    // partitionSlotsByRange verwirft 'free' — fuer die reine Liste bleiben wir
-    // daher bei einer eigenen, status-unabhaengigen Range-Filterung.
+    // partitionSlotsByRange verwirft 'free' — fuer die reine Liste bleibt die
+    // eigene, status-unabhaengige Range-Filterung in buildEventListFromLabels.
     const rangeStartMs = new Date(String(startDt).includes('T') ? startDt : `${rangeStartDate}T00:00:00`).getTime();
     const rangeEndMs = new Date(String(endDt).includes('T') ? endDt : `${rangeEndDate}T23:59:59`).getTime();
-    const events = deduped.filter((slot) => {
-      const dayStartMs = new Date(`${slot.date}T00:00:00`).getTime();
-      const s = slot.allDay ? dayStartMs : new Date(`${slot.date}T${slot.start}:00`).getTime();
-      const e = slot.allDay ? dayStartMs + 86400000 : new Date(`${slot.date}T${slot.end}:00`).getTime();
-      return s < rangeEndMs && e > rangeStartMs;
+    const built = buildEventListFromLabels({
+      labels: eventCollection.labels,
+      defaultYear,
+      startMs: rangeStartMs,
+      endMs: rangeEndMs,
+      dedupeMode: 'time'
     });
+    const events = built.events;
 
-    // Stabil nach Datum und Beginn sortieren.
-    events.sort((a, b) =>
-      `${a.date}T${a.start || '00:00'}`.localeCompare(`${b.date}T${b.start || '00:00'}`)
-    );
+    // EHRLICHE ABDECKUNG (13.12.2026): Der Wochenpfad rendert per Definition nur
+    // EINE Woche. Liegt der angefragte Zeitraum darüber hinaus, ist die Liste
+    // eine Teilmenge — das wird jetzt ausgewiesen statt stillschweigend
+    // gemeldet (der eigentliche Fehler: 07.–31.12. lieferte nur 07.–13.12.).
+    const renderedWeekEnd = rendered.endDate || (rendered.startDate ? addIsoDays(rendered.startDate, 6) : null);
+    const rangeStartMs2 = new Date(`${rangeStartDate}T00:00:00`).getTime();
+    const rangeEndMs2 = new Date(`${rangeEndDate}T00:00:00`).getTime();
+    const uncoveredRanges = [];
+    if (rendered.startDate && renderedWeekEnd) {
+      if (rangeStartDate < rendered.startDate) {
+        uncoveredRanges.push({ from: rangeStartDate, to: addIsoDays(rendered.startDate, -1) });
+      }
+      if (rangeEndDate > renderedWeekEnd) {
+        uncoveredRanges.push({ from: addIsoDays(renderedWeekEnd, 1), to: rangeEndDate });
+      }
+    } else {
+      uncoveredRanges.push({ from: rangeStartDate, to: rangeEndDate });
+    }
+    const rangeVerified = weekVerified && uncoveredRanges.length === 0;
 
     const result = {
       status: 'ok',
       calendar: 'Firmenkalender (Outlook Web)',
+      view: 'week',
+      verifiedBy: weekVerified ? 'week-header' : null,
       timespanText: `${rangeStartDate} bis ${rangeEndDate}`,
       renderedWeek: {
         text: rendered.text,
         startDate: rendered.startDate,
         endDate: rendered.endDate
       },
+      renderedMonths: [],
+      rangeVerified,
+      uncoveredRanges,
       weekVerified,
       dataQuality,
       eventSettlement: {
@@ -6581,8 +7039,14 @@ export class OwaClient {
       count: events.length,
       note: `READ-ONLY Liste aller Termine (busy/free/tentative/Ganztag) aus der OWA-Wochenansicht ` +
         `für ${rangeStartDate} bis ${rangeEndDate}. Pseudo-Slots (Arbeitsort, ohne Titel, URLs) entfernt, ` +
-        `Duplikate zusammengeführt, nach Woche sortiert.`
+        `Duplikate zusammengeführt, nach Datum sortiert.`
     };
+    if (!rangeVerified && uncoveredRanges.length) {
+      result.note += ` WARNUNG: Der Wochenpfad deckt nur die gerenderte Woche ` +
+        `${rendered.startDate}–${renderedWeekEnd} ab. NICHT gelesen: ` +
+        uncoveredRanges.map((r) => `${r.from}–${r.to}`).join(', ') +
+        `. Für vollständige Mehrwochen-Zeiträume view:"auto"/"month" nutzen.`;
+    }
     if (dataQuality !== 'verified') {
       result.note += ' WARNUNG: Woche/Event-Grid nicht vollständig verifizierbar — Liste ggf. unvollständig.';
     }
@@ -6597,6 +7061,209 @@ export class OwaClient {
     }
     if (eventElementsFound > 0 && events.length === 0) {
       result.note += ` HINWEIS: ${eventElementsFound} Event-Knoten gelesen, aber keine im angefragten Zeitraum.`;
+    }
+    return result;
+  }
+
+  // ===========================================================================
+  // Monats-Pfad (13.12.2026): liest beliebige Zeiträume über die OWA-
+  // Monatsansicht. Ein Monats-Render liefert alle Termine des Monats (Chips mit
+  // vollem Datum), deshalb genügt pro Monat EIN Render + EINE verifizierte
+  // Navigation. Die Abdeckung wird tageweise gegen die verifizierten Monate
+  // geprüft und jede Lücke als Segment zurückgegeben (rangeVerified).
+  //
+  // Grenzen (ehrlich):
+  //  - max. MONTH_VIEW_MAX_MONTHS Monate pro Aufruf (Default 4) — darüber wird
+  //    rangeVerified:false mit den fehlenden Monaten gemeldet, nichts erfunden.
+  //  - ANGEZEIGTER Monats-Header ist der Beweis; Nav-Buttons werden nur zum
+  //    Bewegen benutzt (ihr Label nennt das Ziel, nicht die Ansicht).
+  //  - "+N more"-Aufklapper an sehr dichten Tagen werden als truncationMarkers
+  //    erkannt und drücken rangeVerified auf false (keine stille Teilmenge).
+  // ===========================================================================
+  async _listCalendarEventsMonth({ start, end, plan = null, maxMonths = MONTH_VIEW_MAX_MONTHS } = {}) {
+    if (!start || !end) {
+      throw new Error('Parameter "start" und "end" sind erforderlich.');
+    }
+
+    const page = await browserManager.ensureContext(true, this.realm).then(r => r.page);
+    this.lastPage = page;
+
+    const startDt = normalizeCalendarDate(start) || start;
+    const endDt = normalizeCalendarDate(end) || end;
+    const rangeStartDate = String(startDt).slice(0, 10);
+    const rangeEndDate = String(endDt).slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(rangeStartDate) || !/^\d{4}-\d{2}-\d{2}$/.test(rangeEndDate)) {
+      throw new Error(`Parameter "start"/"end" sind keine gültigen ISO-Daten: "${start}" / "${end}".`);
+    }
+    const defaultYear = parseInt(rangeStartDate.slice(0, 4), 10);
+
+    const wantedMonths = monthsBetween(rangeStartDate, rangeEndDate);
+    if (wantedMonths.length === 0) {
+      throw new Error(`Der Zeitraum ${rangeStartDate} bis ${rangeEndDate} enthält keinen gültigen Monat.`);
+    }
+    const cappedMonths = wantedMonths.slice(0, Math.max(1, maxMonths));
+
+    const deadline = Date.now() + MONTH_VIEW_TOTAL_BUDGET_MS;
+    const remaining = () => deadline - Date.now();
+
+    const monthUrl = buildCalendarMonthUrl(this.realm);
+    const provenUrl = this.realm
+      ? `https://outlook.office.com/calendar/view/month?realm=${encodeURIComponent(this.realm)}`
+      : 'https://outlook.office.com/calendar/view/month';
+
+    const waitOnCalendarUrl = async (budgetMs) => {
+      const urlDeadline = Date.now() + budgetMs;
+      while (Date.now() < urlDeadline) {
+        if ((page.url() || '').includes('/calendar')) return true;
+        if (Date.now() + 500 > urlDeadline) break;
+        await page.waitForTimeout(500);
+      }
+      return (page.url() || '').includes('/calendar');
+    };
+    const gotoCalendar = async (url) => {
+      const gotoBudget = Math.min(15000, Math.max(2000, remaining()));
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: gotoBudget }).catch(() => null);
+      return waitOnCalendarUrl(Math.min(5000, Math.max(1000, remaining())));
+    };
+
+    let onCalendar = await gotoCalendar(monthUrl);
+    if (!onCalendar) onCalendar = await gotoCalendar(provenUrl);
+    if (!onCalendar) {
+      throw new Error(`Kalender-Tab (Monatsansicht) konnte nicht erreicht werden (URL: ${page.url() || 'unbekannt'}). ` +
+        'Möglicherweise ist die Session abgelaufen — bitte outlook_login erneut ausführen.');
+    }
+
+    // Auf gerenderten Monats-Header warten (Poll). Der Header ist der Beweis —
+    // ein leerer/unklarer Header wird nicht als Monat akzeptiert.
+    const waitForMonthRendered = async (budgetMs) => {
+      const waitDeadline = Date.now() + Math.min(budgetMs, Math.max(0, remaining()));
+      let last = null;
+      while (Date.now() < waitDeadline) {
+        last = await readRenderedMonthView(page);
+        if (last && last.startDate) return last;
+        if (Date.now() + 500 > waitDeadline) break;
+        await page.waitForTimeout(500);
+      }
+      return last;
+    };
+
+    let rendered = await waitForMonthRendered(9000);
+
+    const renderedMonths = [];
+    const monthNavigation = [];
+    const allLabels = [];
+    const truncationMarkers = [];
+
+    for (const target of cappedMonths) {
+      if (remaining() <= 2500) {
+        monthNavigation.push({ year: target.year, month: target.month, status: 'budget-vor-start', clicks: [] });
+        break;
+      }
+      const nav = await navigateToMonthView(page, target, {
+        readMonth: () => readRenderedMonthView(page),
+        sleep: (ms) => page.waitForTimeout(ms),
+        clickWaitMs: Math.min(MONTH_CLICK_RENDER_WAIT_MS, Math.max(500, remaining())),
+        budgetMs: Math.max(0, remaining() - 2500)
+      });
+      monthNavigation.push({
+        year: target.year,
+        month: target.month,
+        status: nav.status,
+        clicks: nav.clicks,
+        displayed: nav.displayed && nav.displayed.year
+          ? `${nav.displayed.year}-${String(nav.displayed.month).padStart(2, '0')}`
+          : null
+      });
+      if (!nav.verified) {
+        if (nav.displayed && nav.displayed.startDate) rendered = nav.displayed;
+        continue;
+      }
+      rendered = nav.displayed;
+      const collected = await collectMonthCalendarLabels(page);
+      for (const label of collected.labels || []) allLabels.push(label);
+      for (const marker of collected.truncationMarkers || []) truncationMarkers.push(marker);
+      renderedMonths.push({
+        text: nav.displayed.text,
+        year: target.year,
+        month: target.month,
+        startDate: nav.displayed.startDate,
+        endDate: nav.displayed.endDate,
+        source: nav.displayed.source || null,
+        eventLabels: (collected.labels || []).length
+      });
+    }
+
+    const coverage = verifyMonthCoverage({ startDate: rangeStartDate, endDate: rangeEndDate, renderedMonths });
+    const missing = missingMonths({ startDate: rangeStartDate, endDate: rangeEndDate, renderedMonths });
+    const truncationDetected = truncationMarkers.length > 0;
+    const rangeVerified = coverage.rangeVerified && !truncationDetected;
+
+    const startMs = new Date(String(startDt).includes('T') ? startDt : `${rangeStartDate}T00:00:00`).getTime();
+    const endMs = new Date(String(endDt).includes('T') ? endDt : `${rangeEndDate}T23:59:59`).getTime();
+    const built = buildEventListFromLabels({
+      labels: allLabels,
+      defaultYear,
+      startMs,
+      endMs,
+      // Titel-bewusste Dedupe: parallele Termine mit identischem Zeitfenster
+      // dürfen im Briefing NICHT verschmelzen.
+      dedupeMode: 'title'
+    });
+    const events = built.events;
+
+    const eventElementsFound = built.labelCount;
+    const dataQuality = resolveDataQuality({ weekVerified: rangeVerified, eventElementsFound });
+    const monthsCapped = wantedMonths.length > cappedMonths.length;
+
+    const result = {
+      status: 'ok',
+      calendar: 'Firmenkalender (Outlook Web)',
+      view: 'month',
+      verifiedBy: renderedMonths.length > 0 ? 'month-header' : null,
+      timespanText: `${rangeStartDate} bis ${rangeEndDate}`,
+      // Legacy-Feld bewusst null: in der Monatsansicht gibt es keine gerenderte
+      // EINE Woche. Die Belege stehen in renderedMonths/monthNavigation.
+      renderedWeek: null,
+      // Legacy-Feld (Wochen-Nachweis): in der Monatsansicht spiegelt es die
+      // Range-Verifikation — explizit dokumentiert in README + Tool-Beschreibung.
+      weekVerified: rangeVerified,
+      rangeVerified,
+      renderedMonths,
+      coveredRanges: coverage.coveredRanges,
+      uncoveredRanges: coverage.uncoveredRanges,
+      missingMonths: missing,
+      monthsRequested: wantedMonths.length,
+      monthsRead: renderedMonths.length,
+      dataQuality,
+      monthNavigation,
+      truncationMarkers,
+      events,
+      count: events.length,
+      note: `READ-ONLY Liste aller Termine (busy/free/tentative/Ganztag) aus der OWA-Monatsansicht ` +
+        `für ${rangeStartDate} bis ${rangeEndDate}. Pseudo-Slots (Arbeitsort, ohne Titel, URLs) entfernt, ` +
+        `Duplikate (gleicher Tag/Zeit/Titel) zusammengeführt, nach Datum sortiert.`
+    };
+    if (monthsCapped) {
+      result.note += ` HINWEIS: Zeitraum umfasst ${wantedMonths.length} Monate — pro Aufruf werden maximal ` +
+        `${cappedMonths.length} gelesen (weiterer Aufruf für den Rest).`;
+    }
+    if (!rangeVerified) {
+      const gaps = coverage.uncoveredRanges.map((r) => `${r.from}–${r.to}`).join(', ') || 'unbekannt';
+      result.note += ` WARNUNG: Zeitraum NICHT vollständig abgedeckt. Ungelesen: ${gaps}.`;
+      if (missing.length) {
+        result.note += ` Fehlende Monate: ${missing.map((m) => `${m.year}-${String(m.month).padStart(2, '0')}`).join(', ')}.`;
+      }
+      const failedNav = monthNavigation.filter((n) => n.status !== 'reached' && n.status !== 'budget-vor-start');
+      if (failedNav.length) {
+        result.note += ` Navigation nicht verifiziert (${failedNav.map((n) => `${n.year}-${String(n.month).padStart(2, '0')}:${n.status}`).join(', ')}).`;
+      }
+    }
+    if (truncationDetected) {
+      result.note += ` WARNUNG: Monatsansicht zeigt "+N more"-Aufklapper (${truncationMarkers.length}) — ` +
+        `an diesen Tagen können weitere Termine verborgen sein (Liste ggf. unvollständig).`;
+    }
+    if (eventElementsFound > 0 && events.length === 0) {
+      result.note += ` HINWEIS: ${eventElementsFound} Termin-Labels in den gelesenen Monaten, aber keine im angefragten Zeitraum.`;
     }
     return result;
   }

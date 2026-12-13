@@ -451,12 +451,17 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'outlook_list_calendar_events',
-        description: 'READ-ONLY: Listet ALLE Termine (Titel, Datum, Start/Ende, Ganztag, Status) des Outlook-FIRMENKALENDERS in einem Zeitraum. Basis für Termin-Briefings. Es wird nur gelesen/navigiert, nichts verändert.',
+        description: 'READ-ONLY: Listet ALLE Termine (Titel, Datum, Start/Ende, Ganztag, Status) des Outlook-FIRMENKALENDERS in einem Zeitraum. Basis für Termin-Briefings. Es wird nur gelesen/navigiert, nichts verändert. view="auto" (Default): Zeitraum in EINER Woche -> Wochenansicht, sonst Monatsansicht (mehrere Monate lesbar, bis 4 Monate pro Aufruf). Das Ergebnis enthält rangeVerified/uncoveredRanges: nur bei rangeVerified=true ist der GESAMTE Zeitraum gelesen; sonst werden die fehlenden Teilbereiche explizit benannt (keine stillen Teilmengen).',
         inputSchema: {
           type: 'object',
           properties: {
             start: { type: 'string', description: 'Start ISO, z.B. "2026-09-15" oder "2026-09-15T09:30:00"' },
             end: { type: 'string', description: 'Ende ISO, z.B. "2026-10-04" oder "2026-10-04T18:00:00"' },
+            view: {
+              type: 'string',
+              enum: ['auto', 'week', 'month'],
+              description: 'Lesepfad: "auto" (Default) = Woche bei Eintages-/Einwochen-Zeiträumen, sonst Monatsansicht; "week" erzwingt die Wochenansicht (nur DIESE Woche wird gelesen, rangeVerified=false bei größeren Zeiträumen); "month" erzwingt die Monatsansicht (max. 4 Monate pro Aufruf).'
+            },
             realm: { type: 'string', description: 'Optionaler Tenant/Realm (z.B. "adesso.de" oder "d-velop.de").' }
           },
           required: ['start', 'end']
@@ -793,7 +798,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case 'outlook_list_calendar_events': {
-        const res = await owaClient.listCalendarEvents({ start: args.start, end: args.end });
+        const res = await owaClient.listCalendarEvents({ start: args.start, end: args.end, view: args?.view });
         return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
       }
 
