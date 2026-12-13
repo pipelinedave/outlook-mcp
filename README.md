@@ -42,7 +42,14 @@ neue E-Mail-Entwürfe sicher anlegen.
 - **Firmenkalender-Tools** (für Blocker & Fokuszeiten im Outlook-Firmenkalender):
   - `outlook_create_calendar_event`: Legt einen Kalender-Eintrag (Standard `transparency: busy`) per OWA DeepLink an. Termin-Zeiten werden korrekt als Berlin-Lokalzeit interpretiert (keine UTC-Verschiebung).
   - `outlook_get_freebusy`: Fragt die Belegung in einem Zeitfenster ab. OHNE `attendees`: eigener Firmenkalender (Busy-Slots aus ARIA-Labels). MIT `attendees` (Array von E-Mails): Verfügbarkeit der angegebenen Teilnehmer über das OWA-GraphQL-Gateway (Free/Busy/Tentative/OOF + gemeinsame freie Slots) — zur kollisionsfreien Terminvorschlag-Findung.
-  - `outlook_list_calendar_events`: **READ-ONLY** – listet ALLE Termine (Titel, Datum, Start/Ende, Ganztag, Status) des Firmenkalenders in einem Zeitraum. Basis für Termin-Briefings. Es wird nur gelesen, nichts verändert. Wochen-Navigation läuft über die OWA-Nav-Buttons mit **Label-Verriegelung** (die Buttons nennen ihre Zielwoche im ARIA-Label, z.B. "Go to next week 9–15 November, 2026 (Week 46)"); der `startdate`-URL-Parameter wird von OWA nicht zuverlässig befolgt (nur noch Optimierungsversuch). Header/Label-Konflikte (OWA-Boot-Flash) werden erkannt und über die Label-abgeleitete Woche aufgelöst.
+  - `outlook_list_calendar_events`: **READ-ONLY** – listet ALLE Termine (Titel, Datum, Start/Ende, Ganztag, Status) des Firmenkalenders in einem Zeitraum. Basis für Termin-Briefings. Es wird nur gelesen, nichts verändert. **Zwei Lesepfade (`view`):**
+    - **`view: "auto"` (Default):** Zeitraum innerhalb EINER Kalenderwoche → Wochenansicht; alles darüber → **Monatsansicht** (beliebige Zeiträume lesbar, bis **4 Monate pro Aufruf**). Kann der Wochenpfad die Zielwoche nicht verifizieren, fällt `auto` ehrlich auf die Monatsansicht zurück (`weekPathFallback` im Ergebnis).
+    - **`view: "week"`:** erzwingt die Wochenansicht (Verhalten vor 13.12.2026). Sie rendert per Definition nur EINE Woche — bei größeren Zeiträumen steht `rangeVerified: false` + `uncoveredRanges` im Ergebnis, statt eine Teilmenge als Erfolg auszugeben.
+    - **`view: "month"`:** erzwingt die Monatsansicht.
+    - **Wochen-Navigation:** über die OWA-Nav-Buttons mit **Label-Verriegelung** (die Buttons nennen ihre Zielwoche im ARIA-Label, z.B. "Go to next week 9–15 November, 2026 (Week 46)"); der `startdate`-URL-Parameter wird von OWA nicht zuverlässig befolgt (nur noch Optimierungsversuch).
+    - **Monats-Navigation (neu 13.12.2026):** `https://outlook.office.com/calendar/view/month`, angezeigter Header `"December 2026, Jump to a specific date or date range."`, Monatswechsel über die Buttons `"Go to next/previous month <Monat Jahr>"`. Auch dort wirkt `startdate` NICHT — navigiert wird per Klick, und nach JEDEM Klick wird der angezeigte Header gegen den Zielmonat geprüft (nur genau ±1 Monat gilt als bewiesen). Die Termin-Chips tragen volle Labels inkl. Datum, werden dokumentweit gesammelt und wie in der Wochenansicht geparst.
+    - **Range-Verifikation (der eigentliche Fix):** `rangeVerified` ist nur `true`, wenn der GESAMTE angefragte Zeitraum durch verifizierte Renders abgedeckt ist. `uncoveredRanges` benennt jede Lücke (`{from,to}`), `missingMonths` die fehlenden Monate. Zusätzlich senken erkannte `"+N more"`-Aufklapper der Monatsansicht (`truncationMarkers`) die Verifikation — es wird nie eine stille Teilmenge als vollständig gemeldet.
+    - **Rückgabe-Shape (erweitert, nicht gebrochen):** bestehende Felder (`status, timespanText, weekVerified, dataQuality, events[], count, eventSettlement`) bleiben. Neu: `view: "week"|"month"`, `rangeVerified`, `uncoveredRanges[]`, `coveredRanges[]`, `renderedMonths[]` (Monatspfad), `missingMonths[]`, `verifiedBy`, `monthNavigation[]`, `truncationMarkers[]`. Im **Monatspfad** ist `renderedWeek` bewusst `null` (es gibt keine EINE gerenderte Woche) und `weekVerified` spiegelt als Legacy-Feld `rangeVerified` — die Belastbarkeit transportiert `dataQuality`.
   - `outlook_get_calendar_event`: **READ-ONLY** – liest die Detail-Ansicht (Reading-Panel) eines Kalender-Events anhand seines Titels. Liefert den vollständigen Detail-Text für Termin-Briefings. **`date`-Parameter (empfohlen):** ISO-Datum in der Zielwoche des Events — ohne `date` wird nur die AKTUELLE Woche durchsucht (Tool-Lücke 05.11.2026: Events in anderen Wochen waren unsichtbar).
   - `outlook_delete_calendar_event`: Löscht ein Kalender-Event anhand seines Titels/Suchbegriffs (über die Wochenansicht + echten Playwright-Klick). Entfernt einzelne Events, verhindert versehentliches Löschen ganzer Serien. **`date`-Parameter (empfohlen):** navigiert verifiziert zur Zielwoche des Events (gleiche Navigations-Primitive wie `list_calendar_events`: startdate-URL, dann verriegelte Nav-Button-Klicks); ohne `date` nur aktuelle Woche. Verify mit Re-Poll gegen OWA Render-Lag — ehrliche Semantik: nicht verifizierbar ⇒ `success: false`, nie ein falsches "gelöscht".
   - `outlook_update_calendar_event`: Bearbeitet einen bestehenden Kalender-Eintrag (Titel/Zeit/Beschreibung) anhand seines Suchbegriffs. **`date`-Parameter (empfohlen):** wie delete — ohne `date` nur aktuelle Woche.
@@ -210,7 +217,15 @@ es wird nur navigiert und gelesen.
   "name": "outlook_list_calendar_events",
   "arguments": { "start": "2026-10-02", "end": "2026-10-09" }
 }
-// -> { status, timespanText, weekVerified, dataQuality, events: [...], count }
+// -> { status, view, timespanText, rangeVerified, uncoveredRanges, weekVerified,
+//      dataQuality, events: [...], count, ... }
+
+// 1b) Mehrwochen-/Mehrmonats-Zeitraum über die Monatsansicht (bis 4 Monate)
+{
+  "name": "outlook_list_calendar_events",
+  "arguments": { "start": "2026-12-01", "end": "2026-12-31", "view": "auto" }
+}
+// -> { view: "month", rangeVerified: true, renderedMonths: [{ year, month, startDate, endDate }], ... }
 
 // 2) Detail-Ansicht (Reading-Panel) eines einzelnen Events lesen
 {
@@ -223,12 +238,30 @@ es wird nur navigiert und gelesen.
 Ehrlichkeits-Garantien:
 - Die Zielwoche wird ausschließlich am **angezeigten Wochen-Header** verifiziert;
   falsche Wochen liefern bewusst keine Daten (`renderedWeekContains`).
-- `dataQuality` ist nur `'verified'`, wenn die Woche verifiziert **und**
+- In der Monatsansicht ist der **angezeigte Monats-Header** der Beweis; jeder
+  Monatswechsel wird nach dem Klick gegen den Zielmonat geprüft.
+- `rangeVerified` ist nur `true`, wenn der **gesamte** angefragte Zeitraum
+  gelesen wurde. Sonst stehen `uncoveredRanges` (`{from,to}`) und ggf.
+  `missingMonths` im Ergebnis — eine Teilmenge wird nie als vollständig gemeldet.
+- `dataQuality` ist nur `'verified'`, wenn der Zeitraum verifiziert **und**
   Event-Knoten gelesen wurden – sonst wird die Liste ehrlich als unvollständig
   ausgewiesen.
 - Pseudo-Slots (Arbeitsort, „(ohne Titel)“, URLs) und Duplikate werden entfernt.
+  In der Monatsansicht ist die Dedupe titel-bewusst (Datum + Zeit + Titel), damit
+  zwei **parallele** Termine mit identischem Zeitfenster nicht verschmelzen.
 - `outlook_get_calendar_event` öffnet das Event per Doppelklick im lesenden
   Reading-Panel – keine Schreiboperation.
+
+Grenzen der Monatsansicht (bewusst dokumentiert):
+- **Max. 4 Monate pro Aufruf.** Größere Zeiträume liefern `rangeVerified:false`
+  + `uncoveredRanges`/`missingMonths`; der Rest wird mit einem weiteren Aufruf gelesen.
+- **`"+N more"`-Aufklapper:** OWA kann an sehr dichten Tagen Termine hinter einem
+  Aufklapper verstecken. Solche Marker werden erkannt (`truncationMarkers`) und
+  senken `rangeVerified` auf `false`. Eine vollständige Erkennung ist nicht
+  garantierbar — deshalb bleibt `rangeVerified` die ehrliche Aussage.
+- Ein Monats-Render enthält auch Termine der angrenzenden Gittertage (z. B. 30.11.
+  in der Dezember-Ansicht). Sie werden mitgenommen, aber die Abdeckungs-Aussage
+  bezieht sich konservativ auf den **verifizierten Monat**.
 
 ### Anbindung an den `otto`-Agenten (otto.md)
 
