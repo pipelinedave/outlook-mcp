@@ -11,6 +11,9 @@ import {
   verifyMonthCoverage,
   missingMonths,
   resolveCalendarViewPlan,
+  navigateToMonthView,
+  expandMonthOverflowMarkers,
+  collectMonthLabelsSettled,
   dedupeEventSlots,
   buildEventListFromLabels
 } from '../src/owa.js';
@@ -348,6 +351,155 @@ describe('Monatsansicht: reine Funktionen', () => {
     const out = dedupeEventSlots(slots);
     assert.equal(out.length, 2, 'zwei unterschiedliche Titel, das exakte Duplikat fliegt raus');
     assert.deepEqual(out.map((s) => s.title).sort(), ['Austausch', 'Stadt Hörstel']);
+  });
+
+  test('buildEventListFromLabels: filtert Pseudo-Slots, respektiert Range, sortiert', () => {
+    const built = buildEventListFromLabels({
+      labels: [
+        'TeamSync, 10:00 to 11:00, Wednesday, December 2, 2026, Busy',
+        'Alt, 10:00 to 11:00, Wednesday, November 25, 2026, Busy',
+        'Working location, all day event, Thursday, December 3, 2026'
+      ],
+      defaultYear: 2026,
+      startMs: new Date('2026-12-01T00:00:00').getTime(),
+      endMs: new Date('2026-12-31T23:59:59').getTime()
+    });
+    assert.deepEqual(built.events.map((e) => e.title), ['TeamSync']);
+    assert.equal(built.labelCount, 3);
+  });
+});
+
+describe('navigateToMonthView: Button-Hydration, Klick-Verifikation, Budget', () => {
+  // Fake-Uhr: sleep() schiebt die Zeit, damit Poll-Schleifen deterministisch
+  // und ohne echte Wartezeit laufen.
+  const harness = ({ start = { year: 2026, month: 12 }, appearAfterClicks = 0, noEffect = false, unreadableFirst = false } = {}) => {
+    const clock = { t: 0 };
+    const state = { displayed: { ...start }, attempts: 0 };
+    let firstRead = true;
+    const readMonth = () => {
+      if (unreadableFirst && firstRead) return { text: null, startDate: null, endDate: null };
+      firstRead = false;
+      return { ...state.displayed, text: `${state.displayed.year}-${state.displayed.month}`, startDate: monthSpan(state.displayed.year, state.displayed.month).startDate, endDate: monthSpan(state.displayed.year, state.displayed.month).endDate };
+    };
+    const clickMonth = (dir) => {
+      state.attempts++;
+      if (state.attempts <= appearAfterClicks) return false; // Button noch nicht da
+      if (!noEffect) {
+        state.displayed = dir === 'next' ? addMonths(state.displayed, 1) : addMonths(state.displayed, -1);
+      }
+      return true;
+    };
+    return {
+      state,
+      opts: {
+        readMonth,
+        clickMonth,
+        sleep: (ms) => { clock.t += Number(ms) || 0; },
+        clickWaitMs: 4500,
+        navButtonWaitMs: 6000,
+        pollMs: 500,
+        budgetMs: 30000,
+        now: () => clock.t
+      }
+    };
+  };
+
+  test('Button erscheint erst nach dem ersten Render -> Poll, dann verifizierter Schritt', async () => {
+    const h = harness({ appearAfterClicks: 3 });
+    const res = await navigateToMonthView(null, { year: 2027, month: 1 }, h.opts);
+    assert.equal(res.verified, true);
+    assert.equal(res.status, 'reached');
+    assert.deepEqual(h.state.displayed, { year: 2027, month: 1 });
+  });
+
+  test('Klick ohne Wirkung -> click-unverified (nichts wird behauptet)', async () => {
+    const h = harness({ noEffect: true });
+    const res = await navigateToMonthView(null, { year: 2027, month: 1 }, h.opts);
+    assert.equal(res.verified, false);
+    assert.equal(res.status, 'click-unverified');
+  });
+
+  test('Header zuerst unlesbar -> month-header-unreadable', async () => {
+    const h = harness({ unreadableFirst: true });
+    const res = await navigateToMonthView(null, { year: 2026, month: 12 }, h.opts);
+    assert.equal(res.verified, false);
+    assert.equal(res.status, 'month-header-unreadable');
+  });
+
+  test('Button erscheint nie -> nav-button-missing nach dem Wartefenster', async () => {
+    const h = harness({ appearAfterClicks: 9999 });
+    const res = await navigateToMonthView(null, { year: 2027, month: 1 }, h.opts);
+    assert.equal(res.verified, false);
+    assert.equal(res.status, 'nav-button-missing');
+  });
+
+  test('Ziel bereits erreicht -> 0 Klicks', async () => {
+    const h = harness({ start: { year: 2026, month: 12 } });
+    const res = await navigateToMonthView(null, { year: 2026, month: 12 }, h.opts);
+    assert.equal(res.verified, true);
+    assert.deepEqual(res.clicks, []);
+    assert.equal(h.state.attempts, 0);
+  });
+
+  test('expandMonthOverflowMarkers: erfolgreiches Aufklappen entfernt den Abstrich', async () => {
+    const state = { labels: ['A, 09:00 to 10:00, Tuesday, December 1, 2026, Busy'], markers: ['2 more events from Tuesday, December 1, 2026 in agenda view'], clicks: [] };
+    const res = await expandMonthOverflowMarkers(null, {
+      initialMarkers: state.markers,
+      sleep: () => {},
+      now: () => 0,
+      budgetMs: 10000,
+      clickMarker: (m) => { state.clicks.push(m); state.labels.push('B, 11:00 to 12:00, Tuesday, December 1, 2026, Busy'); return true; },
+      collect: () => ({ labels: state.labels, truncationMarkers: [] })
+    });
+    assert.equal(res.complete, true);
+    assert.deepEqual(res.remaining, []);
+    assert.equal(res.expanded, 1);
+    assert.equal(state.labels.length, 2, 'aufgeklappter Tag liefert den zusätzlichen Termin');
+  });
+
+  test('expandMonthOverflowMarkers: fehlgeschlagener Klick bleibt Abstrich', async () => {
+    const res = await expandMonthOverflowMarkers(null, {
+      initialMarkers: ['2 more events from Tuesday, December 1, 2026 in agenda view'],
+      sleep: () => {},
+      now: () => 0,
+      budgetMs: 10000,
+      clickMarker: () => false,
+      collect: () => ({ labels: [], truncationMarkers: [] })
+    });
+    assert.equal(res.complete, false);
+    assert.equal(res.remaining.length, 1);
+    assert.equal(res.expanded, 0);
+  });
+
+  test('collectMonthLabelsSettled: leerer Erst-Read wird nachgepollt (Grid-Hydration)', async () => {
+    const clock = { t: 0 };
+    const reads = [
+      { labels: [], truncationMarkers: [] },
+      { labels: ['A, 09:00 to 10:00, Tuesday, December 1, 2026, Busy'], truncationMarkers: [] },
+      { labels: ['A, 09:00 to 10:00, Tuesday, December 1, 2026, Busy'], truncationMarkers: [] }
+    ];
+    let i = 0;
+    const res = await collectMonthLabelsSettled(null, {
+      graceMs: 5000,
+      pollMs: 500,
+      sleep: (ms) => { clock.t += ms; },
+      now: () => clock.t,
+      collect: () => reads[Math.min(i++, reads.length - 1)]
+    });
+    assert.equal(res.labels.length, 1, 'nachgepollter Stand, kein falscher Leer-Monat');
+  });
+
+  test('collectMonthLabelsSettled: wirklich leerer Monat endet nach dem Grace-Budget', async () => {
+    const clock = { t: 0 };
+    const res = await collectMonthLabelsSettled(null, {
+      graceMs: 1500,
+      pollMs: 500,
+      sleep: (ms) => { clock.t += ms; },
+      now: () => clock.t,
+      collect: () => ({ labels: [], truncationMarkers: [] })
+    });
+    assert.deepEqual(res.labels, []);
+    assert.ok(clock.t >= 1000, 'Grace-Budget wurde ausgeschöpft');
   });
 });
 

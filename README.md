@@ -49,7 +49,7 @@ neue E-Mail-Entwürfe sicher anlegen.
     - **Wochen-Navigation:** über die OWA-Nav-Buttons mit **Label-Verriegelung** (die Buttons nennen ihre Zielwoche im ARIA-Label, z.B. "Go to next week 9–15 November, 2026 (Week 46)"); der `startdate`-URL-Parameter wird von OWA nicht zuverlässig befolgt (nur noch Optimierungsversuch).
     - **Monats-Navigation (neu 13.12.2026):** `https://outlook.office.com/calendar/view/month`, angezeigter Header `"December 2026, Jump to a specific date or date range."`, Monatswechsel über die Buttons `"Go to next/previous month <Monat Jahr>"`. Auch dort wirkt `startdate` NICHT — navigiert wird per Klick, und nach JEDEM Klick wird der angezeigte Header gegen den Zielmonat geprüft (nur genau ±1 Monat gilt als bewiesen). Die Termin-Chips tragen volle Labels inkl. Datum, werden dokumentweit gesammelt und wie in der Wochenansicht geparst.
     - **Range-Verifikation (der eigentliche Fix):** `rangeVerified` ist nur `true`, wenn der GESAMTE angefragte Zeitraum durch verifizierte Renders abgedeckt ist. `uncoveredRanges` benennt jede Lücke (`{from,to}`), `missingMonths` die fehlenden Monate. Zusätzlich senken erkannte `"+N more"`-Aufklapper der Monatsansicht (`truncationMarkers`) die Verifikation — es wird nie eine stille Teilmenge als vollständig gemeldet.
-    - **Rückgabe-Shape (erweitert, nicht gebrochen):** bestehende Felder (`status, timespanText, weekVerified, dataQuality, events[], count, eventSettlement`) bleiben. Neu: `view: "week"|"month"`, `rangeVerified`, `uncoveredRanges[]`, `coveredRanges[]`, `renderedMonths[]` (Monatspfad), `missingMonths[]`, `verifiedBy`, `monthNavigation[]`, `truncationMarkers[]`. Im **Monatspfad** ist `renderedWeek` bewusst `null` (es gibt keine EINE gerenderte Woche) und `weekVerified` spiegelt als Legacy-Feld `rangeVerified` — die Belastbarkeit transportiert `dataQuality`.
+    - **Rückgabe-Shape (erweitert, nicht gebrochen):** bestehende Felder (`status, timespanText, weekVerified, dataQuality, events[], count, eventSettlement`) bleiben. Neu: `view: "week"|"month"`, `rangeVerified`, `uncoveredRanges[]`, `coveredRanges[]`, `renderedMonths[]` (Monatspfad), `missingMonths[]`, `verifiedBy`, `monthNavigation[]`, `truncationMarkers[]`, `overflowExpandedDays`. Im **Monatspfad** ist `renderedWeek` bewusst `null` (es gibt keine EINE gerenderte Woche) und `weekVerified` spiegelt als Legacy-Feld `rangeVerified` — die Belastbarkeit transportiert `dataQuality`.
   - `outlook_get_calendar_event`: **READ-ONLY** – liest die Detail-Ansicht (Reading-Panel) eines Kalender-Events anhand seines Titels. Liefert den vollständigen Detail-Text für Termin-Briefings. **`date`-Parameter (empfohlen):** ISO-Datum in der Zielwoche des Events — ohne `date` wird nur die AKTUELLE Woche durchsucht (Tool-Lücke 05.11.2026: Events in anderen Wochen waren unsichtbar).
   - `outlook_delete_calendar_event`: Löscht ein Kalender-Event anhand seines Titels/Suchbegriffs (über die Wochenansicht + echten Playwright-Klick). Entfernt einzelne Events, verhindert versehentliches Löschen ganzer Serien. **`date`-Parameter (empfohlen):** navigiert verifiziert zur Zielwoche des Events (gleiche Navigations-Primitive wie `list_calendar_events`: startdate-URL, dann verriegelte Nav-Button-Klicks); ohne `date` nur aktuelle Woche. Verify mit Re-Poll gegen OWA Render-Lag — ehrliche Semantik: nicht verifizierbar ⇒ `success: false`, nie ein falsches "gelöscht".
   - `outlook_update_calendar_event`: Bearbeitet einen bestehenden Kalender-Eintrag (Titel/Zeit/Beschreibung) anhand seines Suchbegriffs. **`date`-Parameter (empfohlen):** wie delete — ohne `date` nur aktuelle Woche.
@@ -255,10 +255,13 @@ Ehrlichkeits-Garantien:
 Grenzen der Monatsansicht (bewusst dokumentiert):
 - **Max. 4 Monate pro Aufruf.** Größere Zeiträume liefern `rangeVerified:false`
   + `uncoveredRanges`/`missingMonths`; der Rest wird mit einem weiteren Aufruf gelesen.
-- **`"+N more"`-Aufklapper:** OWA kann an sehr dichten Tagen Termine hinter einem
-  Aufklapper verstecken. Solche Marker werden erkannt (`truncationMarkers`) und
-  senken `rangeVerified` auf `false`. Eine vollständige Erkennung ist nicht
-  garantierbar — deshalb bleibt `rangeVerified` die ehrliche Aussage.
+- **`"+N more"`-Aufklapper:** OWA kann an sehr dichten Tagen Termine hinter
+  einem Aufklapper verstecken (`"2 more events from Friday, November 6, 2026 in
+  agenda view"`). Solche Marker werden **aufgeklappt** (Klick je Marker, live
+  verifiziert: der Tag zeigt danach alle Termine, kein Dialog) und erneut gelesen.
+  Nur Marker, die **nicht** aufgeklappt werden konnten (Budget/Cap), bleiben als
+  `truncationMarkers` stehen und senken `rangeVerified` auf `false`
+  (`overflowExpandedDays` nennt die Anzahl aufgeklappter Tage).
 - Ein Monats-Render enthält auch Termine der angrenzenden Gittertage (z. B. 30.11.
   in der Dezember-Ansicht). Sie werden mitgenommen, aber die Abdeckungs-Aussage
   bezieht sich konservativ auf den **verifizierten Monat**.

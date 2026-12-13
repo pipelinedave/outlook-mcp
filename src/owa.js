@@ -2442,6 +2442,7 @@ export function isHeaderReadVerified(rendered) {
 
 export const MONTH_VIEW_TOTAL_BUDGET_MS = 55000;
 export const MONTH_CLICK_RENDER_WAIT_MS = 4500;
+export const MONTH_NAV_BUTTON_WAIT_MS = 6000;
 export const MONTH_VIEW_MAX_MONTHS = 4;
 export const MONTH_VIEW_MAX_CLICKS = 13;
 
@@ -2519,7 +2520,6 @@ export async function collectMonthCalendarLabels(page, { max = 400 } = {}) {
 }
 
 // Klickt den Monats-Navigations-Button (previous|next) der OWA-Monatsansicht.
-// Rückgabe: true, wenn ein passender Button gefunden und geklickt wurde.
 export async function clickMonthNavButton(page, direction) {
   const dir = direction === 'previous' ? 'previous' : 'next';
   return page.evaluate((d) => {
@@ -2535,16 +2535,126 @@ export async function clickMonthNavButton(page, direction) {
   }, dir);
 }
 
+// Klickt den "+N more events … in agenda view"-Aufklapper einer Tageszelle.
+// Live-Befund 13.12.2026: Der Klick klappt die Tageszelle auf — danach tragen
+// ALLE Termine des Tages ihre vollen Labels (aus 33 Labels der November-Ansicht
+// wurden 36; der Tag 06.11. zeigte anschliessend alle 3 Termine). Es gibt
+// keinen Dialog und keinen View-Wechsel.
+export async function clickMonthOverflowMarker(page, markerLabel) {
+  return page.evaluate((want) => {
+    const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+    const target = norm(want);
+    for (const el of document.querySelectorAll('[aria-label]')) {
+      const al = norm(el.getAttribute && el.getAttribute('aria-label'));
+      if (!al || !/\bmore events?\b|\bweitere termine\b/i.test(al)) continue;
+      if (target && al !== target) continue;
+      try { el.click(); return true; } catch (e) { return false; }
+    }
+    return false;
+  }, markerLabel);
+}
+
+// Sammelt die Monats-Labels mit SETTLE: nach einem Monatswechsel ist der
+// Header sofort da, das Event-Grid hydratisiert aber verzoegert (Live-Befund
+// 13.12.2026: Oktober-Ansicht lieferte direkt nach dem Wechsel 0 Labels, obwohl
+// 52 Termine existieren). Deshalb poll bis die Label-Menge über zwei Polls
+// stabil ist — oder bis zum Grace-Budget (dann ehrlich der letzte Stand).
+export async function collectMonthLabelsSettled(page, {
+  graceMs = 2600,
+  pollMs = 500,
+  maxPolls = 40,
+  sleep = (ms) => page.waitForTimeout(ms),
+  collect = () => collectMonthCalendarLabels(page),
+  now = () => Date.now()
+} = {}) {
+  const deadline = now() + Math.max(0, graceMs);
+  let last = await collect();
+  let lastCount = (last.labels || []).length;
+  let polls = 1;
+  while (polls < maxPolls && now() + pollMs <= deadline) {
+    await sleep(pollMs);
+    const next = await collect();
+    polls++;
+    const nextCount = (next.labels || []).length;
+    if (nextCount > 0 && nextCount === lastCount) {
+      // Zwei aufeinanderfolgende Polls mit gleicher, nicht-leerer Menge -> stabil.
+      next.settlePolls = polls;
+      return next;
+    }
+    last = next;
+    lastCount = nextCount;
+  }
+  last.settlePolls = polls;
+  return last;
+}
+
+// Klappt alle erkannten "+N more"-Marker der Monatsansicht auf (begrenzt).
+// EHRENAMTLICH BEGRENZT: max. `maxClicks` Klicks, eigenes Zeitbudget, und ein
+// Marker, dessen Klick FEHLSCHLÄGT, gilt weiterhin als NICHT aufgeklappt
+// (`remaining`) — daraus wird rangeVerified:false. Aufgeklappte Marker werden
+// NICHT als Verifikations-Abstrich geführt (sie sind gelesen), verbleibende
+// schon.
+export async function expandMonthOverflowMarkers(page, {
+  initialMarkers = [],
+  maxClicks = 8,
+  budgetMs = 12000,
+  clickWaitMs = 1500,
+  sleep = (ms) => page.waitForTimeout(ms),
+  collect = () => collectMonthCalendarLabels(page),
+  clickMarker = (label) => clickMonthOverflowMarker(page, label),
+  now = () => Date.now()
+} = {}) {
+  const deadline = now() + Math.max(0, budgetMs);
+  const attempted = new Set();
+  const clicked = new Set();
+  const log = [];
+  let markers = Array.from(new Set(initialMarkers || []));
+  let tries = 0;
+  let budgetHit = false;
+  while (tries < maxClicks) {
+    const next = markers.find((m) => !attempted.has(m));
+    if (!next) break;
+    if (now() >= deadline) { budgetHit = true; break; }
+    attempted.add(next);
+    tries++;
+    const ok = await clickMarker(next);
+    if (!ok) { log.push({ marker: next, ok: false }); continue; }
+    clicked.add(next);
+    await sleep(clickWaitMs);
+    const after = await collect();
+    markers = Array.from(new Set([...markers, ...((after && after.truncationMarkers) || [])]));
+    log.push({ marker: next, ok: true, labels: ((after && after.labels) || []).length });
+  }
+  const remaining = markers.filter((m) => !clicked.has(m));
+  return {
+    expanded: clicked.size,
+    remaining,
+    complete: remaining.length === 0 && !budgetHit,
+    budgetHit,
+    clicks: tries,
+    log
+  };
+}
+
 // Navigiert die Monatsansicht verifiziert zum Zielmonat.
 // Nach JEDEM Klick wird der angezeigte Header neu gelesen — nur ein Schritt von
 // genau ±1 Monat in die geklickte Richtung gilt als bewiesen. Alles andere
 // (Header unlesbar, Klick ohne Wirkung, Sprung > 1 Monat) bricht EHRLICH ab und
 // liefert verified:false mit Grund; es wird kein Monat als gelesen behauptet.
+//
+// ROBUSTHEIT (Live-Befund 13.12.2026): OWA hydratisiert die Monats-Toolbar
+// gestaffelt — der Monatsname (Picker/Header) ist lesbar, BEVOR die
+// Prev/Next-Buttons im DOM sind. Ein sofortiger Klick fand deshalb keinen
+// Button ("nav-button-missing", obwohl der Header schon Dezember meldete).
+// Deshalb: (a) auf den Button kurz warten/pollen, (b) nach dem Klick den neuen
+// Header mehrfach pollen statt ihn einmalig zu lesen.
 export async function navigateToMonthView(page, target, {
   readMonth = () => readRenderedMonthView(page),
   clickMonth = (dir) => clickMonthNavButton(page, dir),
   sleep = (ms) => page.waitForTimeout(ms),
   clickWaitMs = MONTH_CLICK_RENDER_WAIT_MS,
+  navButtonWaitMs = MONTH_NAV_BUTTON_WAIT_MS,
+  pollMs = 500,
   maxClicks = MONTH_VIEW_MAX_CLICKS,
   budgetMs = 30000,
   now = () => Date.now()
@@ -2561,14 +2671,34 @@ export async function navigateToMonthView(page, target, {
     if (delta === 0) return { verified: true, status: 'reached', displayed, clicks };
     if (now() >= deadline) return { verified: false, status: 'budget', displayed, clicks };
     const direction = delta > 0 ? 'next' : 'previous';
-    const clicked = await clickMonth(direction);
+
+    // (a) Button kann beim ersten Render noch fehlen -> kurz pollen.
+    let clicked = false;
+    const navDeadline = Math.min(now() + Math.max(0, navButtonWaitMs), deadline);
+    for (;;) {
+      clicked = await clickMonth(direction);
+      if (clicked) break;
+      if (now() + pollMs > navDeadline) break;
+      await sleep(pollMs);
+    }
     clicks.push(direction);
     if (!clicked) return { verified: false, status: 'nav-button-missing', displayed, clicks };
-    await sleep(clickWaitMs);
-    const after = await readMonth();
-    if (!after || !after.startDate) return { verified: false, status: 'after-click-unreadable', displayed: after || displayed, clicks };
-    const step = monthDelta(displayed, after);
+
+    // (b) Header aktualisiert verzoegert -> auf genau ±1 Schritt pollen.
     const want = direction === 'next' ? 1 : -1;
+    const clickDeadline = Math.min(now() + Math.max(0, clickWaitMs), deadline);
+    let after = null;
+    let step = null;
+    for (;;) {
+      after = await readMonth();
+      if (after && after.startDate) {
+        step = monthDelta(displayed, after);
+        if (step === want) break;
+      }
+      if (now() + pollMs > clickDeadline) break;
+      await sleep(pollMs);
+    }
+    if (!after || !after.startDate) return { verified: false, status: 'after-click-unreadable', displayed: after || displayed, clicks };
     if (step !== want) return { verified: false, status: 'click-unverified', displayed: after, clicks };
     displayed = after;
   }
@@ -7153,6 +7283,7 @@ export class OwaClient {
     const monthNavigation = [];
     const allLabels = [];
     const truncationMarkers = [];
+    let overflowExpandedDays = 0;
 
     for (const target of cappedMonths) {
       if (remaining() <= 2500) {
@@ -7179,9 +7310,33 @@ export class OwaClient {
         continue;
       }
       rendered = nav.displayed;
-      const collected = await collectMonthCalendarLabels(page);
+      let collected = await collectMonthLabelsSettled(page, {
+        sleep: (ms) => page.waitForTimeout(ms),
+        graceMs: Math.min(3000, Math.max(600, remaining() - 1500))
+      });
+      // "+N more"-Aufklapper: an dichten Tagen versteckt die Monatsansicht
+      // Termine. Sie werden aufgeklappt und erneut gelesen — nur was danach
+      // NICHT aufgeklappt werden konnte, bleibt ein Verifikations-Abstrich.
+      let markers = (collected.truncationMarkers || []).slice();
+      if (markers.length > 0 && remaining() > 4000) {
+        const expansion = await expandMonthOverflowMarkers(page, {
+          initialMarkers: markers,
+          maxClicks: 8,
+          budgetMs: Math.max(0, Math.min(12000, remaining() - 3000)),
+          sleep: (ms) => page.waitForTimeout(ms),
+          collect: () => collectMonthCalendarLabels(page)
+        });
+        overflowExpandedDays += expansion.expanded;
+        if (expansion.expanded > 0) {
+          collected = await collectMonthLabelsSettled(page, {
+            sleep: (ms) => page.waitForTimeout(ms),
+            graceMs: Math.min(2000, Math.max(500, remaining() - 1200))
+          });
+        }
+        markers = expansion.remaining;
+      }
       for (const label of collected.labels || []) allLabels.push(label);
-      for (const marker of collected.truncationMarkers || []) truncationMarkers.push(marker);
+      for (const marker of markers) truncationMarkers.push(marker);
       renderedMonths.push({
         text: nav.displayed.text,
         year: target.year,
@@ -7237,6 +7392,7 @@ export class OwaClient {
       dataQuality,
       monthNavigation,
       truncationMarkers,
+      overflowExpandedDays,
       events,
       count: events.length,
       note: `READ-ONLY Liste aller Termine (busy/free/tentative/Ganztag) aus der OWA-Monatsansicht ` +
