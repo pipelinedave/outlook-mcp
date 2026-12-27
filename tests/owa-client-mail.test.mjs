@@ -990,6 +990,256 @@ describe('OwaClient attachments, toggleFlag, archiveEmail, discardDraft', () => 
     assert.ok(scrollEvaluates > 0, 'die Scroll-Enumeration wurde wirklich gefahren');
   });
 
+  // =====================================================================
+  // BATCH 7c — saveAttachments: Default-Zielordner, Home-Guard, Namens-
+  // kollission, Trigger-Kaskade (direkt/hover/Vorschau/keiner), Download-
+  // fehlerpfad und Weg B (Inline-Bilder, wenn KEIN Chip gespeichert wurde)
+  // =====================================================================
+
+  // evaluateHandle-Simulation: das evaluate-Callback laeuft ECHT gegen das
+  // Fake-DOM; das Ergebnis-Array wird wie bei Playwright in Element-Handles
+  // verpackt (getProperties -> Map '0','1',... -> dispose).
+  const chipHandleFor = (el, over = {}) => ({
+    evaluate: async (fn) => fn(el),
+    scrollIntoViewIfNeeded: async () => {},
+    $: async () => null,
+    hover: async () => {},
+    click: async () => {},
+    dispose: async () => {},
+    ...over
+  });
+  const handleArrayFor = (els, factory) => ({
+    getProperties: async () => new Map((els || []).map((el, i) => [String(i), factory(el, i)])),
+    dispose: async () => {}
+  });
+  const runHandleFn = (els, factory) => async (fn, ...args) => handleArrayFor(fn(...args), (el, i) => chipHandleFor(el, factory(el, i)));
+
+  test('saveAttachments: Default-Zielordner unter ~/projects/outlook-attachments + Chip-Download', async () => {
+    const client = new OwaClient('d-velop.de');
+    const chipEl = makeEl({ tagName: 'BUTTON', attrs: { role: 'button' }, innerText: 'bericht.pdf' });
+    const attContainer = makeEl({ attrs: { 'aria-label': 'Anlagen' }, children: [chipEl] });
+    const paneDom = makeEl({ attrs: { role: 'main' }, children: [attContainer] });
+    const triggerHandle = { click: async () => {} };
+    const fakeDownload = { suggestedFilename: () => 'bericht.pdf', saveAs: async (dest) => { fs.writeFileSync(dest, 'PDF-DATA'); } };
+    const page = makeBasePage({
+      waitForSelector: async () => true,
+      $$: async () => [{ click: async () => {} }],
+      evaluateHandle: runHandleFn(null, () => ({ $: async (sel) => (sel.includes('Download') ? triggerHandle : null) })),
+      waitForEvent: async (ev) => (ev === 'download' ? fakeDownload : null)
+    });
+    client.getPage = async () => page;
+
+    let res;
+    await withFakeDom(paneDom, async () => {
+      res = await client.saveAttachments({ index: 0 });
+    });
+    try {
+      const stampRoot = path.join(os.homedir(), 'projects', 'outlook-attachments');
+      assert.ok(res.destDir.startsWith(stampRoot), 'Default-Ziel liegt unter ~/projects/outlook-attachments');
+      assert.match(res.destDir, /\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$/, 'Zeitstempel-Unterordner');
+      assert.equal(res.savedCount, 1);
+      assert.equal(res.saved[0].source, 'chip-download');
+      assert.ok(fs.existsSync(res.saved[0].file));
+    } finally {
+      // Erst die Pruefungen, dann wegraeumen (sonst loescht der Cleanup
+      // die gerade gepruefte Datei).
+      if (res && res.destDir) fs.rmSync(res.destDir, { recursive: true, force: true });
+    }
+  });
+
+  test('saveAttachments: Home-Guard lehnt destDir ausserhalb von ~ ab', async () => {
+    const client = new OwaClient('d-velop.de');
+    const paneDom = makeEl({ attrs: { role: 'main' }, children: [] });
+    const page = makeBasePage({
+      waitForSelector: async () => true,
+      $$: async () => [{ click: async () => {} }],
+      evaluateHandle: runHandleFn(null, () => ({}))
+    });
+    client.getPage = async () => page;
+
+    await withFakeDom(paneDom, async () => {
+      await assert.rejects(
+        () => client.saveAttachments({ index: 0, destDir: '/tmp/evil-attachments' }),
+        /destDir muss innerhalb des Home-Verzeichnisses liegen/
+      );
+    });
+  });
+
+  test('saveAttachments: Namens-Kollission -> zweiter Chip wird bericht-1.pdf', async () => {
+    const client = new OwaClient('d-velop.de');
+    const chipA = makeEl({ tagName: 'BUTTON', attrs: { role: 'button' }, innerText: 'bericht.pdf' });
+    const chipB = makeEl({ tagName: 'BUTTON', attrs: { role: 'button' }, innerText: 'bericht.pdf' });
+    const attContainer = makeEl({ attrs: { 'aria-label': 'Anlagen' }, children: [chipA, chipB] });
+    const paneDom = makeEl({ attrs: { role: 'main' }, children: [attContainer] });
+    const triggerHandle = { click: async () => {} };
+    const fakeDownload = { suggestedFilename: () => 'bericht.pdf', saveAs: async (dest) => { fs.writeFileSync(dest, 'X'); } };
+    const page = makeBasePage({
+      waitForSelector: async () => true,
+      $$: async () => [{ click: async () => {} }],
+      evaluateHandle: runHandleFn(null, () => ({ $: async (sel) => (sel.includes('Download') ? triggerHandle : null) })),
+      waitForEvent: async (ev) => (ev === 'download' ? fakeDownload : null)
+    });
+    client.getPage = async () => page;
+
+    await withFakeDom(paneDom, async () => {
+      const res = await client.saveAttachments({ index: 0, destDir: tmpDir });
+      assert.equal(res.savedCount, 2, 'beide Chips werden gespeichert');
+      assert.match(res.saved[0].file, /bericht\.pdf$/);
+      assert.match(res.saved[1].file, /bericht-1\.pdf$/, 'uniqueTarget weicht die Kollission auf');
+    });
+  });
+
+  test('saveAttachments: Chip-Name/Scroll scheitern + Download fehlt -> generischer Name im failed', async () => {
+    const client = new OwaClient('d-velop.de');
+    const chipEl = makeEl({ tagName: 'BUTTON', attrs: { role: 'button' }, innerText: 'bericht.pdf' });
+    const attContainer = makeEl({ attrs: { 'aria-label': 'Anlagen' }, children: [chipEl] });
+    const paneDom = makeEl({ attrs: { role: 'main' }, children: [attContainer] });
+    const triggerHandle = { click: async () => {} };
+    // evaluate wirft (Chip rerendert) -> Name faellt auf 'anhang' zurueck;
+    // scroll wirft (unkritisch); waitForEvent liefert KEIN download-Event
+    // -> TypeError im Download-Block -> failed mit Escaped-Error.
+    const chipHandle = {
+      evaluate: async () => { throw new Error('chip rerendert'); },
+      scrollIntoViewIfNeeded: async () => { throw new Error('scroll kaputt'); },
+      $: async (sel) => (sel.includes('Download') ? triggerHandle : null),
+      hover: async () => {},
+      click: async () => {},
+      dispose: async () => {}
+    };
+    const page = makeBasePage({
+      waitForSelector: async () => true,
+      $$: async () => [{ click: async () => {} }],
+      evaluateHandle: async (fn, ...args) => handleArrayFor(fn(...args), () => chipHandle)
+    });
+    client.getPage = async () => page;
+
+    await withFakeDom(paneDom, async () => {
+      const res = await client.saveAttachments({ index: 0, destDir: tmpDir });
+      assert.equal(res.success, false);
+      assert.equal(res.failed.length, 1);
+      assert.equal(res.failed[0].name, 'anhang', 'Name faellt bei Ausnahme-Problem auf generisch zurueck');
+      assert.match(res.failed[0].error, /suggestedFilename/);
+      assert.ok(page.pressedKeys.includes('Escape'), 'Escape wird nach dem Fehlschlag gedrueckt');
+    });
+  });
+
+  test('saveAttachments: Trigger erst nach Hover gefunden -> chip-download', async () => {
+    const client = new OwaClient('d-velop.de');
+    const chipEl = makeEl({ tagName: 'BUTTON', attrs: { role: 'button' }, innerText: 'foto.png' });
+    const attContainer = makeEl({ attrs: { 'aria-label': 'Anlagen' }, children: [chipEl] });
+    const paneDom = makeEl({ attrs: { role: 'main' }, children: [attContainer] });
+    const triggerHandle = { click: async () => {} };
+    let hoverCalled = false;
+    let selRound = 0;
+    const chipHandle = {
+      evaluate: async (fn) => fn(chipEl),
+      scrollIntoViewIfNeeded: async () => {},
+      // Runde 1 (3 Kandidaten): alles null; Runde 2 (nach Hover): Trigger
+      $: async (sel) => (++selRound > 3 && sel.includes('Download') ? triggerHandle : null),
+      hover: async () => { hoverCalled = true; },
+      click: async () => {},
+      dispose: async () => {}
+    };
+    const fakeDownload = { suggestedFilename: () => 'foto.png', saveAs: async (dest) => { fs.writeFileSync(dest, 'PNG'); } };
+    const page = makeBasePage({
+      waitForSelector: async () => true,
+      $$: async () => [{ click: async () => {} }],
+      evaluateHandle: async (fn, ...args) => handleArrayFor(fn(...args), () => chipHandle),
+      waitForEvent: async (ev) => (ev === 'download' ? fakeDownload : null)
+    });
+    client.getPage = async () => page;
+
+    await withFakeDom(paneDom, async () => {
+      const res = await client.saveAttachments({ index: 0, destDir: tmpDir });
+      assert.equal(hoverCalled, true, 'der Hover-Fallback wurde gefahren');
+      assert.equal(res.savedCount, 1);
+      assert.equal(res.saved[0].source, 'chip-download');
+    });
+  });
+
+  test('saveAttachments: Trigger erst in der Vorschau -> chip-vorschau-download', async () => {
+    const client = new OwaClient('d-velop.de');
+    const chipEl = makeEl({ tagName: 'BUTTON', attrs: { role: 'button' }, innerText: 'scan.pdf' });
+    const attContainer = makeEl({ attrs: { 'aria-label': 'Anlagen' }, children: [chipEl] });
+    const paneDom = makeEl({ attrs: { role: 'main' }, children: [attContainer] });
+    const triggerHandle = { click: async () => {} };
+    let chipClicked = false;
+    const chipHandle = {
+      evaluate: async (fn) => fn(chipEl),
+      scrollIntoViewIfNeeded: async () => {},
+      $: async () => null, // kein Trigger am Chip noch nach Hover
+      hover: async () => {},
+      click: async () => { chipClicked = true; },
+      dispose: async () => {}
+    };
+    const fakeDownload = { suggestedFilename: () => 'scan.pdf', saveAs: async (dest) => { fs.writeFileSync(dest, 'PDF'); } };
+    const page = makeBasePage({
+      waitForSelector: async () => true,
+      $$: async () => [{ click: async () => {} }],
+      evaluateHandle: async (fn, ...args) => handleArrayFor(fn(...args), () => chipHandle),
+      // Vorschau-Panel: nur der OHNE Dialog-Praefixende Selektor trifft
+      $: async (sel) => (sel === '[data-icon-name="Download"]' ? triggerHandle : null),
+      waitForEvent: async (ev) => (ev === 'download' ? fakeDownload : null)
+    });
+    client.getPage = async () => page;
+
+    await withFakeDom(paneDom, async () => {
+      const res = await client.saveAttachments({ index: 0, destDir: tmpDir });
+      assert.equal(chipClicked, true, 'der Chip-Klick oeffnet die Vorschau');
+      assert.equal(res.savedCount, 1);
+      assert.equal(res.saved[0].source, 'chip-vorschau-download', 'die Quelle benennt den Vorschau-Umweg ehrlich');
+    });
+  });
+
+  test('saveAttachments: kein Trigger anywhere -> failed + Escape, kein Throw', async () => {
+    const client = new OwaClient('d-velop.de');
+    const chipEl = makeEl({ tagName: 'BUTTON', attrs: { role: 'button' }, innerText: 'kaputt.docx' });
+    const attContainer = makeEl({ attrs: { 'aria-label': 'Anlagen' }, children: [chipEl] });
+    const paneDom = makeEl({ attrs: { role: 'main' }, children: [attContainer] });
+    const page = makeBasePage({
+      waitForSelector: async () => true,
+      $$: async () => [{ click: async () => {} }],
+      evaluateHandle: runHandleFn(null, () => ({})) // $ immer null, Vorschaupage.$ auch
+    });
+    client.getPage = async () => page;
+
+    await withFakeDom(paneDom, async () => {
+      const res = await client.saveAttachments({ index: 0, destDir: tmpDir });
+      assert.equal(res.success, false);
+      assert.equal(res.failed.length, 1);
+      assert.match(res.failed[0].error, /Kein Download-Trigger gefunden/);
+      assert.ok(page.pressedKeys.includes('Escape'), 'Escape schliesst die halb-offene Vorschau');
+    });
+  });
+
+  test('saveAttachments: Weg B — Inline-Bild wird gespeichert, wenn kein Chip ueber Weg A ging', async () => {
+    const client = new OwaClient('d-velop.de');
+    const inlineImg = makeEl({
+      tagName: 'IMG',
+      attrs: {
+        src: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        alt: 'Screenshot 1'
+      },
+      rect: { width: 320, height: 200 }
+    });
+    const paneDom = makeEl({ attrs: { role: 'main' }, children: [inlineImg] });
+    const page = makeBasePage({
+      waitForSelector: async () => true,
+      $$: async () => [{ click: async () => {} }],
+      evaluateHandle: runHandleFn(null, () => ({})) // keine Chips -> saved bleibt leer
+    });
+    client.getPage = async () => page;
+
+    await withFakeDom(paneDom, async () => {
+      const res = await client.saveAttachments({ index: 0, destDir: tmpDir, includeInlineImages: true });
+      assert.equal(res.savedCount, 1, 'Weg B extrahiert das Inline-Bild');
+      assert.equal(res.saved[0].source, 'inline-image');
+      assert.match(res.saved[0].file, /inline-bild-1\.png$/);
+      assert.ok(fs.existsSync(res.saved[0].file));
+      assert.ok(res.saved[0].sizeBytes > 0);
+    });
+  });
+
   test('toggleFlag and archiveEmail succeed when found and throw when missing', async () => {
     const client = new OwaClient('d-velop.de');
     let flagClicked = false;
