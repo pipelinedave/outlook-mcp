@@ -525,3 +525,109 @@ describe('OwaClient.getAttendeeAvailability (Fake-Kontext)', () => {
     await assert.rejects(() => client.getAttendeeAvailability({ attendees: ['a@x.de'], start: '2026-10-28T10:00:00', end: '2026-10-28T09:00:00' }), /nach "start"/);
   });
 });
+
+// ===========================================================================
+// Batch 7d: captureScheduleToken — Bearer-Token-Mitschnitt beim Kalender-Boot
+// (Luecken 6880-6955). Die Methode bekommt die page DIREKT (nicht ueber
+// ensureContext), ein minimales Fake mit on/off/goto/waitForTimeout genuegt.
+// Die Wartephase endet entweder ueber den Token-Fang (im ersten
+// waitForTimeout gefeuert) oder ueber einen Date.now-Warp (No-Token-Fall).
+// ===========================================================================
+describe('captureScheduleToken (Batch 7d)', () => {
+  const makeJwt = (claims) =>
+    'eyJhbGciOiJIUzI1NiJ9.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.signatur';
+
+  test('Budget aufgebraucht -> ehrliche Fehler-Rueckgabe, Seite wird nicht angefasst', async () => {
+    const client = new OwaClient('d-velop.de');
+    const r1 = await client.captureScheduleToken({}, { remaining: () => 0 });
+    assert.equal(r1.token, null);
+    assert.match(r1.error, /Kein Zeitbudget/);
+    // slice < minSlice (2000) -> phaseBudgetMs liefert ebenfalls 0
+    const r2 = await client.captureScheduleToken({}, { remaining: () => 1500 });
+    assert.equal(r2.token, null);
+    assert.match(r2.error, /Kein Zeitbudget/);
+  });
+
+  test('Boot-Erfolg: Token + URL + userId aus dem nachgelesenen Request-Body', async () => {
+    const jwt = makeJwt({ exp: Math.floor(Date.now() / 1000) + 3600, upn: 'ext-dhal@d-velop.de' });
+    let reqHandler = null;
+    let fired = false;
+    let pdCalls = 0;
+    const page = {
+      on: (ev, h) => { if (ev === 'request') reqHandler = h; },
+      off: () => {},
+      goto: async () => {},
+      waitForTimeout: async () => {
+        if (reqHandler && !fired) {
+          fired = true;
+          // Erster postData-Aufruf (im Request-Event) liefert NICHTS,
+          // der Nachlese-Durchlauf findet die userId.
+          reqHandler({
+            url: () => 'https://outlook.office.com/outlookgatewayb2/graphql',
+            headers: () => ({ authorization: 'Bearer ' + jwt }),
+            postData: () => (++pdCalls === 1 ? '' : '{"variables":{"userId":"user-9"}}')
+          });
+        }
+      }
+    };
+    const client = new OwaClient('d-velop.de');
+    const res = await client.captureScheduleToken(page, { remaining: () => 60000 });
+    assert.equal(res.token, jwt);
+    assert.equal(res.userId, 'user-9', 'userId kommt aus der postData-Nachlese');
+    assert.equal(res.url, 'https://outlook.office.com/outlookgatewayb2/graphql');
+    assert.equal(res.source, 'boot');
+    assert.equal(client._scheduleToken, jwt);
+    assert.equal(client._scheduleUserId, 'user-9');
+  });
+
+  test('Kein GraphQL-Call gefangen -> ehrliche Fehler-Rueckgabe (Warp beendet die Wartephase)', async () => {
+    const realNow = Date.now;
+    let warped = false;
+    const page = {
+      on: () => {},
+      off: () => {},
+      goto: async () => {},
+      waitForTimeout: async () => {
+        if (!warped) {
+          warped = true;
+          Date.now = () => realNow() + 5000; // jenseits des waitEnd (Budget 2500)
+        }
+      }
+    };
+    try {
+      const client = new OwaClient('d-velop.de');
+      const res = await client.captureScheduleToken(page, { remaining: () => 2500 });
+      assert.equal(res.token, null);
+      assert.match(res.error, /Kein GraphQL-Call mit Bearer-Token/);
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  test('userId aus JWT-Claim + URL-Fallback + source refresh bei force', async () => {
+    const jwt = makeJwt({ exp: Math.floor(Date.now() / 1000) + 3600, upn: 'ext-dhal@d-velop.de' });
+    let reqHandler = null;
+    let fired = false;
+    const page = {
+      on: (ev, h) => { reqHandler = h; },
+      off: () => {},
+      goto: async () => {},
+      waitForTimeout: async () => {
+        if (!fired) {
+          fired = true;
+          reqHandler({
+            url: () => 'outlookgatewayb2/graphql', // ohne Schema -> new URL wirft
+            headers: () => ({ authorization: 'Bearer ' + jwt }),
+            postData: () => '' // liefert nie eine userId
+          });
+        }
+      }
+    };
+    const client = new OwaClient('d-velop.de');
+    const res = await client.captureScheduleToken(page, { remaining: () => 60000, force: true });
+    assert.equal(res.token, jwt);
+    assert.equal(res.userId, 'ext-dhal@d-velop.de', 'userId faellt auf den JWT-upn-Claim zurueck');
+    assert.equal(res.url, 'https://outlook.cloud.microsoft/outlookgatewayb2/graphql', 'unparsebare URL -> Fallback');
+    assert.equal(res.source, 'refresh');
+  });
+});

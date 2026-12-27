@@ -619,3 +619,86 @@ describe('Bug 2 — Verdrahtung: getFreeBusy nutzt den getesteten Pfad', () => {
     assert.notEqual(WEEK_VIEW_STATES.notReady, WEEK_VIEW_STATES.wrongWeek);
   });
 });
+
+// ===========================================================================
+// Batch 7d — Label-Verriegelung vor dem Klick (runWeekButtonClick, Block
+// 3997-4023): Ein ARIA-Label mit FREMDER Woche verweigert den Klick.
+// Impliziert das Label eine andere aktuelle Woche als der Header-Read
+// (impliedCurrent != prevStart), kommt ein ehrliches guard-blocked-Result
+// mit der aus dem Label abgeleiteten Woche zurueck; sonst laeuft die
+// Schleife zum naechsten Kandidaten weiter (continue).
+// ===========================================================================
+describe('Label-Verriegelung (Batch 7d)', () => {
+  // Fake-Page MIT getAttribute — die geteilte fakePage hat KEINE
+  // (dort bleibt labelText null, der Label-Block laeuft nie an).
+  const labelPage = (labelFor) => {
+    const clicks = [];
+    return {
+      clicks,
+      locator(selector) {
+        return {
+          first() {
+            return {
+              async waitFor() {},
+              async click() { clicks.push(selector); },
+              async getAttribute(name) { return name === 'aria-label' ? labelFor(selector) : null; }
+            };
+          }
+        };
+      }
+    };
+  };
+
+  const FOREIGN_LABEL = '21. September – 27. September 2026'; // Woche 2026-09-21
+
+  test('Fremdes Label + Header-Konflikt -> guard-blocked mit Label-Woche', async () => {
+    const probe = [];
+    const page = labelPage(() => FOREIGN_LABEL);
+    const r = await runWeekButtonClick({
+      direction: 1,
+      prevStart: '2026-09-21',
+      targetStart: '2026-09-28',
+      page,
+      probe,
+      readWeek: async () => WRONG_WEEK, // datiert, Ziel nicht enthalten -> Guard laesst durch
+      afterClick: async () => ({ week: TARGET_WEEK, verified: 'changed' }),
+      remainingMs: () => 30000
+    });
+    assert.equal(r.clicked, false);
+    assert.equal(r.guard, WEEK_CLICK_GUARD_REASONS.labelHeaderConflict);
+    assert.equal(r.verified, 'guard-blocked');
+    assert.equal(r.foundAny, true);
+    assert.equal(r.clickedAny, false);
+    assert.equal(r.week.startDate, '2026-09-14', 'impliedCurrent = labelWeek - Klickschritt');
+    assert.equal(r.week.endDate, '2026-09-20');
+    assert.equal(r.week.source, 'nav-label-derivation');
+    assert.equal(page.clicks.length, 0, 'kein Klick auf ein konfliktendes Label');
+    assert.equal(probe.length, 1);
+    assert.equal(probe[0].clicked, false);
+    assert.match(probe[0].note, /Label-Zielwoche 2026-09-21 abgelehnt/);
+  });
+
+  test('Fremdes Label ohne Konflikt -> continue: naechster Kandidat klickt', async () => {
+    const probe = [];
+    const page = labelPage((sel) => (sel === 'sel-foreign' ? FOREIGN_LABEL : null));
+    const r = await runWeekButtonClick({
+      direction: 1,
+      prevStart: null, // renderedStart unbekannt -> kein impliedCurrent -> continue-Pfad
+      targetStart: '2026-09-28',
+      page,
+      probe,
+      candidates: [
+        { selector: 'sel-foreign', kind: 'aria-label-de' },
+        { selector: 'sel-good', kind: 'aria-label-en' }
+      ],
+      readWeek: async () => WRONG_WEEK,
+      afterClick: async () => ({ week: TARGET_WEEK, verified: 'changed' }),
+      remainingMs: () => 30000
+    });
+    assert.deepEqual(page.clicks, ['sel-good'], 'nur der unbeschriftete Kandidat wurde geklickt');
+    assert.equal(probe.length, 2);
+    assert.equal(probe[0].clicked, false);
+    assert.match(probe[0].note, /abgelehnt/);
+    assert.equal(r.clicked, true);
+  });
+});
