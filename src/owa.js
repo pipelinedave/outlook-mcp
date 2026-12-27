@@ -5071,6 +5071,19 @@ export function selectConversationTargetIndex(cards) {
 // OwaClient._renderReadingPane (page.evaluate duerfen laut Scope-Audit keine
 // Modul-Referenzen ueber die Serialisierungsgrenze nehmen). Die Auswahl-Logik
 // (welche Karte?) bleibt hier oben als reine, getestete Funktion.
+// Compose-Editor-Selektor (Modul-Scope, seit Batch-3-Testlauf 27.12.2026):
+// wird von createDraft UND declineMeeting (Kommentar-Editor) gebraucht.
+// Vorher war der Selektor lokal in createDraft deklariert — declineMeeting
+// warf darauf einen ReferenceError, sobald ein Ablehnungs-Kommentar injiziert
+// werden sollte (durch DOM-Test aufgedeckt).
+const EDITOR_SEL =
+  'div[role="textbox"][contenteditable="true"][aria-label*="Message body" i], ' +
+  'div[role="textbox"][contenteditable="true"][aria-label*="Nachrichtentext" i], ' +
+  '[contenteditable="true"][aria-label*="Message body" i], ' +
+  '[contenteditable="true"][aria-label*="Nachrichtentext" i], ' +
+  'div[role="textbox"][aria-label*="Message body" i], ' +
+  'div[role="textbox"][aria-label*="Nachrichtentext" i]';
+
 export class OwaClient {
   constructor(realm = config.defaultRealm) {
     this.realm = realm;
@@ -5346,13 +5359,8 @@ export class OwaClient {
     // /mail/, App noch im Ladeuebergang). Der Editor ist dann nicht da, obwohl
     // Selektor und Profil korrekt sind. Deshalb: URL pruefen und GENAU EINMAL
     // erneut navigieren, bevor abgebrochen wird.
-    const EDITOR_SEL =
-      'div[role="textbox"][contenteditable="true"][aria-label*="Message body" i], ' +
-      'div[role="textbox"][contenteditable="true"][aria-label*="Nachrichtentext" i], ' +
-      '[contenteditable="true"][aria-label*="Message body" i], ' +
-      '[contenteditable="true"][aria-label*="Nachrichtentext" i], ' +
-      'div[role="textbox"][aria-label*="Message body" i], ' +
-      'div[role="textbox"][aria-label*="Nachrichtentext" i]';
+    // (EDITOR_SEL steht seit dem Batch-3-Testlauf im Modul-Scope — declineMeeting
+    // brauchte denselben Selektor und lief sonst in einen ReferenceError.)
 
     let editor = await activePage.waitForSelector(EDITOR_SEL, { timeout: 15000 }).catch(() => null);
 
@@ -9997,7 +10005,9 @@ export class OwaClient {
       }
 
       // Compose-Editor der Ablehnungs-Antwort finden (echter contenteditable-Knoten)
-      const editor = await activePage.waitForSelector(
+      // (let statt const: Re-Wait unten darf den Handle ersetzen — durch
+      // DOM-Test aufgedeckter TypeError, 27.12.2026)
+      let editor = await activePage.waitForSelector(
         'div[role="textbox"][contenteditable="true"][aria-label*="Message body" i], ' +
         'div[role="textbox"][contenteditable="true"][aria-label*="Nachrichtentext" i], ' +
         '[contenteditable="true"][aria-label*="Message body" i], ' +
