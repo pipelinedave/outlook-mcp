@@ -365,4 +365,135 @@ describe('ECHTER PFAD: OwaClient.getFreeBusy — Ergebnis-Invarianten', () => {
     assert.equal(res.busySlotsReliable, false);
     assert.ok(res.diagnostics, 'Diagnostik muss den Gegenbeleg zeigen');
   });
+
+  // =====================================================================
+  // BATCH 7a — getFreeBusy: Fehlerpfade + Klick-/Wartepfade
+  // (Validierung, no-calendar-tab, early-no-dated-header, view-not-ready,
+  //  GUARD 2, Multi-Wochen-Fallback, Event-Wartephase)
+  //
+  // Zeit-Strategie: die Warteschleifen haengen am GLOBALLEN Date.now (nicht am
+  // injizierbaren `now`-Parameter). Ein Time-Warp (+X ms pro Call) treibt alle
+  // Budgets sofort in die Erschoepfung, ohne echte Sekunden zu verbrennen.
+  // =====================================================================
+
+  const warpTime = (msPerCall, fn) => {
+    const realNow = Date.now;
+    let calls = 0;
+    Date.now = () => { calls++; return realNow() + calls * msPerCall; };
+    return Promise.resolve(fn()).finally(() => { Date.now = realNow; });
+  };
+
+  test('Validierung: ohne start/end wird geworfen (einziger Throw-Pfad)', async () => {
+    const client = new OwaClient();
+    await assert.rejects(() => client.getFreeBusy({ start: '2026-09-28' }), /start.*end|Parameter/);
+    await assert.rejects(() => client.getFreeBusy({ end: '2026-10-04' }), /Parameter/);
+    await assert.rejects(() => client.getFreeBusy({}), /Parameter/);
+  });
+
+  test('kein Kalender-Tab erreichbar -> error + abortReason no-calendar-tab', async () => {
+    // goto aendert die URL NICHT und die URL enthaelt nie /calendar:
+    // beide gotoCalendar-Versuche (optimizedUrl, provenUrl) scheitern.
+    const cal = buildCalendar({ displayedMonday: '2026-09-21' });
+    cal.page.url = () => 'https://outlook.office.com/mail/inbox';
+    cal.page.goto = async () => true;
+    const res = await warpTime(10000, () => run(cal, '2026-09-28', '2026-10-04'));
+    assert.equal(res.status, 'error');
+    assert.match(res.error, /Kalender-Tab konnte nicht erreicht werden/);
+    assert.equal(res.diagnostics.abortReason, 'no-calendar-tab');
+    assert.equal(res.diagnostics.budget.usedMs > 0, true, 'Budget-Report ist gefuellt');
+  });
+
+  test('FRUEHER ABBRUCH: kein Header, keine Events, Restbudget < Eskalationsschwelle', async () => {
+    // Leerer Kalender-Tab (kein Banner, keine Events) + Time-Warp +12s/Call:
+    // das 45s-Gesamtbudget laeuft vor dem Early-Check in die Erschoepfung
+    // (Restbudget < FREEBUSY_MIN_REMAINING_FOR_ESCALATION_MS = 12000).
+    const cal = buildCalendar({ displayedMonday: '2026-09-21' });
+    cal.doc = () => ({ querySelectorAll: () => [], querySelector: () => null, body: { innerText: '' } });
+    cal.page.evaluate = async (fn, arg) => { globalThis.document = cal.doc(); return fn(arg); };
+    const res = await warpTime(12000, () => run(cal, '2026-09-28', '2026-10-04'));
+    assert.equal(res.status, 'error');
+    assert.match(res.error, /Früher Abbruch|keinen datierten Wochen-Header/);
+    assert.equal(res.diagnostics.abortReason, 'early-no-dated-header');
+  });
+
+  test('ZUSTAND 1: Ansicht nicht bereit -> Warten + 1x Reload der startdate-URL -> view-not-ready', async () => {
+    // Header nie datierbar (kein Banner-Text, keine Nav-Buttons), keine Events.
+    // WICHTIG: page.evaluate muss auf den UEBERSCHRIEBENEN Fake-DOM zeigen —
+    // die interne doc()-Closure von buildCalendar wuerde sonst weiter die
+    // Nav-Buttons liefern (der Klickpfad haehte sonst durch).
+    const cal = buildCalendar({ displayedMonday: '2026-09-21' });
+    cal.doc = () => ({
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      body: { innerText: 'Work week' }
+    });
+    cal.page.evaluate = async (fn, arg) => { globalThis.document = cal.doc(); return fn(arg); };
+    const res = await warpTime(1000, () => run(cal, '2026-09-28', '2026-10-04'));
+    assert.equal(cal.state.reloads, 1, 'der harte Reload der startdate-URL wird GENAU EINMAL versucht');
+    assert.equal(res.diagnostics.abortReason, 'view-not-ready');
+    // Der Grund ist im renderedWeek-Objekt (readError), NICHT in diagnostics.headerReadError
+    // (das wird erst spaeter in der Ergebnis-Assembly gesetzt — GUARD 2 returnt frueher).
+    assert.equal(res.renderedWeek.readError, 'no-displayed-header');
+    const probe = (res.diagnostics.weekButtonProbe || []).find((e) => e.guard === 'view-not-ready');
+    assert.ok(probe, 'der Klickpfad protokolliert die Guard-Verweigerung');
+    assert.ok(probe.waitedMs >= 0, 'der Probe-Eintrag nennt die gewartete Zeit');
+  });
+
+  test('GUARD 2: Kalenderansicht nicht geladen (kein Header, keine Events, Budget reicht)', async () => {
+    // Kein Header/keine Events, aber das Restbudget traegt die Eskalationsleiter
+    // (kein Early-Return): nach der Schleife greift GUARD 2.
+    const cal = buildCalendar({ displayedMonday: '2026-09-21' });
+    cal.doc = () => ({ querySelectorAll: () => [], querySelector: () => null, body: { innerText: '' } });
+    cal.page.evaluate = async (fn, arg) => { globalThis.document = cal.doc(); return fn(arg); };
+    const res = await warpTime(1000, () => run(cal, '2026-09-28', '2026-10-04'));
+    assert.equal(res.status, 'error');
+    assert.match(res.error, /Kalenderansicht nicht geladen/);
+    assert.equal(res.diagnostics.abortReason, 'view-not-ready');
+    assert.equal(cal.state.reloads, 1);
+  });
+
+  test('Multi-Wochen: Klick scheitert -> 1x goto-Fallback -> ehrlicher button-Abbruch', async () => {
+    // Lesbarer Header der FALSCHEN Woche (2026-10-19), angefragt KW 41
+    // (2026-10-12) — aber KEINE Nav-Buttons im DOM: jeder Klick-Kandidat
+    // fehlt -> !r.clicked -> EIN goto-Fallback (provenUrl, kein startdate)
+    // -> dann 'no-week-button'.
+    const cal = buildCalendar({ displayedMonday: '2026-10-19' });
+    const banner = mkNode({
+      tag: 'DIV', attrs: { role: 'banner', 'aria-label': `${weekLabel('2026-10-19')}, Jump to a specific date or date range.` }
+    });
+    cal.doc = () => ({ querySelectorAll: () => [banner], querySelector: () => banner, body: { innerText: '' } });
+    cal.page.evaluate = async (fn, arg) => { globalThis.document = cal.doc(); return fn(arg); };
+    // locator auch ueberschreiben: die interne Closure wuerde sonst die
+    // prev/next-Buttons aus dem ECHTEN Fake-DOM liefern (Klick waere moeglich).
+    cal.page.locator = () => ({
+      first: () => ({
+        async waitFor() { throw new Error('not visible'); },
+        async click() { throw new Error('not found'); }
+      })
+    });
+    const res = await run(cal, '2026-10-12', '2026-10-18');
+    assert.deepEqual(cal.state.clicks, [], 'es wird NICHT geklickt (keine Kandidaten)');
+    assert.equal(cal.state.gotos.length, 2, 'optimizedUrl + EIN provenUrl-Fallback');
+    assert.ok(cal.state.gotos[1].includes('/calendar/view/week'), 'Fallback zielt auf die bewaehrte Kalender-URL');
+    assert.ok(!cal.state.gotos[1].includes('startdate='), 'der Fallback traegt KEINEN startdate-Parameter');
+    assert.notEqual(res.status, 'ok', 'die Zielwoche wurde nicht erreicht');
+    assert.equal(res.diagnostics.abortReason, 'no-week-button', 'ehrlicher Abbruchgrund');
+  });
+
+  test('Event-Wartephase: Daten der Zielwoche werden trotz spaetem Render extrahiert', async () => {
+    // eventsByWeek liefert die Events erst NACH dem Klick (KW 40). Die
+    // Wartephase (makeEventObserver + waitForCalendarEvents) pollt auf
+    // datumsqualifizierte Treffer und die Abschluss-Sammlung liest 2 Slots.
+    const eventsByWeek = (mondayIso) => (mondayIso === '2026-09-28'
+      ? ['TeamSync, 10:00 to 11:00, Monday, September 28, 2026, Busy',
+        'Review, 14:00 to 15:00, Tuesday, September 29, 2026, Busy']
+      : []);
+    const cal = buildCalendar({ displayedMonday: '2026-09-21', eventsByWeek });
+    const res = await run(cal, '2026-09-28', '2026-10-04');
+    assert.equal(res.status, 'ok', JSON.stringify(res.error || res.note).slice(0, 400));
+    assert.equal(res.busySlots.length, 2, `zwei Slots der Zielwoche (war ${res.busySlots.length})`);
+    assert.equal(res.busySlotsReliable, true);
+    assert.equal(res.diagnostics, undefined, 'sauberer Lauf -> keine Diagnostik');
+    assert.deepEqual(cal.state.clicks, ['next'], 'ein Klick in die Zielwoche');
+  });
 });
