@@ -424,6 +424,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             is_all_day: { type: 'boolean', description: 'Ganztägig? (Standard: false)', default: false },
             timezone: { type: 'string', description: 'Optional, Default Europe/Berlin', default: 'Europe/Berlin' },
             transparency: { type: 'string', description: 'busy (nicht verfügbar, Standard) oder free', enum: ['busy', 'free'], default: 'busy' },
+            attendees: { type: 'array', items: { type: 'string' }, description: 'Optionale E-Mail-Adressen der Pflicht-Teilnehmer (bei Angabe wird die Einladung direkt gesendet)' },
+            optional_attendees: { type: 'array', items: { type: 'string' }, description: 'Optionale E-Mail-Adressen als OPTIONALE Teilnehmer (Outlook-CC der Besprechungsanfrage)' },
+            teams_meeting: { type: 'boolean', description: 'Teams-Besprechung aktivieren? (Standard: false)', default: false },
             realm: { type: 'string', description: 'Optionaler Tenant/Realm (z.B. "adesso.de" oder "d-velop.de").' }
           },
           required: ['subject', 'start', 'end']
@@ -776,7 +779,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           body: args?.body,
           is_all_day: args?.is_all_day ?? false,
           timezone: args?.timezone || 'Europe/Berlin',
-          transparency: args?.transparency || 'busy'
+          transparency: args?.transparency || 'busy',
+          attendees: Array.isArray(args?.attendees) ? args.attendees : [],
+          optional_attendees: Array.isArray(args?.optional_attendees) ? args.optional_attendees : [],
+          teams_meeting: args?.teams_meeting ?? false
         });
         return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
       }

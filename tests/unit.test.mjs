@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveFolder, buildComposeUrl, buildCalendarComposeUrl, buildCalendarWeekUrl, normalizeCalendarDate, FOLDER_MAP, parseWeekHeaderText, parseEventLabel, classifyEventStatus, parseMailRowTimestamp, parseNumericDayHeaderText, resolveRenderedWeekFromCandidates, isWorkLocationPseudoSlot, dedupeBusySlots, partitionSlotsByRange, formatCalendarDiagnostics, FREEBUSY_TOTAL_BUDGET_MS, FREEBUSY_MAX_BUTTON_CLICKS, FREEBUSY_CLICK_RENDER_WAIT_MS, FREEBUSY_MIN_REMAINING_FOR_ESCALATION_MS, phaseBudgetMs, affordableClicks, weekButtonCandidates, evaluateClickVerification, shouldTryNextCandidate, classifyButtonFailure, assembleFreeBusyDiagnostics, slotExtractionWarning, collectCalendarEventLabels, isCalendarEventLabel, filterCalendarHeaderCandidates, isVisibleCalendarElement, parseWeekNumberFromNav, parseNavWeekRange, isoWeekMonday, resolveWeekFromNavButtons, MAILBOX_VERIFICATION_SOURCES, resolveMailboxVerification, isEventGridLabel, EVENT_LABEL_PATTERNS, eventWaitBudgetMs, pollUntilEventGrid, FREEBUSY_EVENT_WAIT_MAX_MS, FREEBUSY_EVENT_WAIT_RESERVE_MS, FREEBUSY_EVENT_WAIT_POLL_MS, EVENT_WAIT_OUTCOMES, canClickSameDirection, weekProbeSkipEntry, eventWaitWarning, CALENDAR_EVENT_SOURCES, eventSourcePlan, normalizeClockTime, mapXToDayColumn, mapYToClockTime, estimateHourPx, buildGeometryEventLabel, deriveEventLabelFromNode, resolveDataQuality, DATA_QUALITY_VALUES, resolveEventWaitOutcome, verifyBodyInserted, isWritableEditor, resolveBodyInserted, isHistoryPreserved, isRealComposeEditor, classifyBodyMatch, buildBodySollIstDiff, normalizeBodyForCompare, evidenceMatchesExpected, parseFlexibleDateInput, resolveReplyTargetAssertion, recipientListContains, extractEmailLike, selectNewestReplyRowCandidate, evaluateDraftCcState } from '../src/owa.js';
+import { resolveFolder, buildComposeUrl, buildCalendarComposeUrl, buildCalendarWeekUrl, normalizeCalendarDate, FOLDER_MAP, parseWeekHeaderText, parseEventLabel, classifyEventStatus, parseMailRowTimestamp, parseNumericDayHeaderText, resolveRenderedWeekFromCandidates, isWorkLocationPseudoSlot, dedupeBusySlots, partitionSlotsByRange, formatCalendarDiagnostics, FREEBUSY_TOTAL_BUDGET_MS, FREEBUSY_MAX_BUTTON_CLICKS, FREEBUSY_CLICK_RENDER_WAIT_MS, FREEBUSY_MIN_REMAINING_FOR_ESCALATION_MS, phaseBudgetMs, affordableClicks, weekButtonCandidates, evaluateClickVerification, shouldTryNextCandidate, classifyButtonFailure, assembleFreeBusyDiagnostics, slotExtractionWarning, collectCalendarEventLabels, isCalendarEventLabel, filterCalendarHeaderCandidates, isVisibleCalendarElement, parseWeekNumberFromNav, parseNavWeekRange, isoWeekMonday, resolveWeekFromNavButtons, MAILBOX_VERIFICATION_SOURCES, resolveMailboxVerification, isEventGridLabel, EVENT_LABEL_PATTERNS, eventWaitBudgetMs, pollUntilEventGrid, FREEBUSY_EVENT_WAIT_MAX_MS, FREEBUSY_EVENT_WAIT_RESERVE_MS, FREEBUSY_EVENT_WAIT_POLL_MS, EVENT_WAIT_OUTCOMES, canClickSameDirection, weekProbeSkipEntry, eventWaitWarning, CALENDAR_EVENT_SOURCES, eventSourcePlan, normalizeClockTime, mapXToDayColumn, mapYToClockTime, estimateHourPx, buildGeometryEventLabel, deriveEventLabelFromNode, resolveDataQuality, DATA_QUALITY_VALUES, resolveEventWaitOutcome, verifyBodyInserted, isWritableEditor, resolveBodyInserted, isHistoryPreserved, isRealComposeEditor, classifyBodyMatch, buildBodySollIstDiff, normalizeBodyForCompare, evidenceMatchesExpected, parseFlexibleDateInput, resolveReplyTargetAssertion, recipientListContains, extractEmailLike, selectNewestReplyRowCandidate, evaluateDraftCcState, evaluateReplyAllRecipientState, extractRecipientWells, buildReplyAllRecipientExpectation } from '../src/owa.js';
 import { config } from '../src/config.js';
 import { owaClient } from '../src/owa.js';
 
@@ -361,6 +361,14 @@ describe('parseWeekHeaderText - Wochen-Header der Kalenderansicht', () => {
   test('EN-Header gleicher Monat ("September 21 - September 27, 2026")', () => {
     const out = parseWeekHeaderText('September 21 - September 27, 2026', new Date(2026, 8, 24));
     assert.deepEqual(out, { startDate: '2026-09-21', endDate: '2026-09-27' });
+  });
+
+  test('EN-Header mit Jahr vor beiden Daten extrahiert das Jahresende korrekt', () => {
+    const out = parseWeekHeaderText('2026, December 28 – 2027, January 03, Jump to a specific date or date range.', new Date(2026, 11, 27));
+    assert.deepEqual(out, { startDate: '2026-12-28', endDate: '2027-01-03' });
+    assert.deepEqual(parseWeekHeaderText('2027, January 04–10, Jump to a specific date or date range.'), {
+      startDate: '2027-01-04', endDate: '2027-01-10'
+    });
   });
 
   test('Jahreswechsel ("29. Dezember – 4. Januar 2026") hebt das Enddatum ins Folgejahr', () => {
@@ -2054,6 +2062,10 @@ describe('resolveDataQuality - ehrliche Verifikationsangabe (Defekt 2)', () => {
     assert.equal(resolveDataQuality({ weekVerified: true, eventElementsFound: 0 }), 'unverified-empty');
   });
 
+  test('angefragter Zeitraum ohne Event-Knoten ist nicht als vollständig verifiziert', () => {
+    assert.equal(resolveDataQuality({ weekVerified: true, eventElementsFound: 0 }), 'unverified-empty');
+  });
+
   test('Woche nicht lesbar -> unverified (unabhaengig von den Events)', () => {
     assert.equal(resolveDataQuality({ weekVerified: false, eventElementsFound: 6 }), 'unverified');
     assert.equal(resolveDataQuality({ weekVerified: false, eventElementsFound: 0 }), 'unverified');
@@ -2612,6 +2624,83 @@ describe('evaluateDraftCcState - Gemeinsamer CC-Beweis für createDraft & replyD
     });
     assert.ok(res2);
     assert.equal(res2.ccPersisted, true);
+  });
+});
+
+describe('Reply-All Empfängerbeweis', () => {
+  const own = 'David.Hallmann@d-velop.de';
+  const sender = 'sender@example.test';
+  const originalTo = 'Moritz.Mlynarek@stadt.de';
+  const secondTo = 'colleague@example.test';
+  const originalCc = 'original.cc@example.test';
+  const requestedCc = 'Lea.Herbers@stadt.de';
+  const source = {
+    from: [sender], to: [own, originalTo, secondTo], cc: [originalCc],
+    rolesSeen: { from: true, to: true, cc: true }
+  };
+
+  test('Extractor zählt keine unbekannten oder From-Chips zu To/Cc', () => {
+    const recipients = extractRecipientWells([
+      { well: 'from', label: own },
+      { well: 'to', label: sender },
+      { well: 'to', label: originalTo },
+      { well: 'cc', label: requestedCc },
+      { well: 'unknown', label: 'noise@example.test' }
+    ]);
+    assert.deepEqual(recipients, { to: [sender, originalTo], cc: [requestedCc] });
+  });
+
+  test('Erwartung umfasst Sender + alle Original-To/Cc, dedupliziert, plus explizites CC', () => {
+    assert.deepEqual(buildReplyAllRecipientExpectation({ source, selfAddresses: [own], requestedCc }), {
+      to: [sender, originalTo, secondTo], cc: [originalCc, requestedCc]
+    });
+  });
+
+  test('nur einer von zwei erwarteten To-Empfängern reicht nicht', () => {
+    const expected = { to: [sender, originalTo, secondTo], cc: [originalCc] };
+    const state = evaluateReplyAllRecipientState({ expected, recipients: { to: [sender, originalTo], cc: [originalCc] } });
+    assert.equal(state.toVerified, false);
+    assert.equal(state.verified, false);
+  });
+
+  test('fehlender Original-Sender schlägt fehl', () => {
+    const expected = buildReplyAllRecipientExpectation({ source, selfAddresses: [own] });
+    const state = evaluateReplyAllRecipientState({
+      expected, recipients: { to: [originalTo, secondTo], cc: [originalCc] }
+    });
+    assert.equal(state.verified, false);
+    assert.equal(state.toVerified, false);
+  });
+
+  test('eigene Mailbox in To oder Cc schlägt fehl', () => {
+    const expected = buildReplyAllRecipientExpectation({ source, selfAddresses: [own] });
+    for (const recipients of [
+      { to: [sender, originalTo, secondTo, own], cc: [originalCc] },
+      { to: [sender, originalTo, secondTo], cc: [originalCc, own] }
+    ]) {
+      assert.equal(evaluateReplyAllRecipientState({ expected, recipients, selfAddresses: [own] }).verified, false);
+    }
+  });
+
+  test('CC nur in To gilt nicht als in CC erhalten', () => {
+    const expected = buildReplyAllRecipientExpectation({ source, selfAddresses: [own], requestedCc });
+    const state = evaluateReplyAllRecipientState({
+      expected,
+      recipients: { to: [sender, originalTo, secondTo, requestedCc], cc: [originalCc] }
+    });
+    assert.equal(state.toVerified, true);
+    assert.equal(state.ccVerified, false);
+    assert.equal(state.verified, false);
+  });
+
+  test('vollständige exakte Rollen-Zuordnung besteht; fehlende Header-Rolle fail-closed', () => {
+    const expected = buildReplyAllRecipientExpectation({ source, selfAddresses: [own], requestedCc });
+    assert.equal(evaluateReplyAllRecipientState({
+      expected, recipients: { to: expected.to, cc: expected.cc }
+    }).verified, true);
+    assert.equal(buildReplyAllRecipientExpectation({
+      source: { ...source, rolesSeen: { ...source.rolesSeen, cc: false } }, selfAddresses: [own]
+    }), null);
   });
 });
 

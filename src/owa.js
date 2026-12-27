@@ -36,6 +36,59 @@ export function resolveFolder(folder) {
   return FOLDER_MAP[folder.toLowerCase()] || folder.toLowerCase();
 }
 
+export async function waitForMessageList(page, {
+  timeoutMs = 12000,
+  retries = 2,
+  pollMs = 350,
+  sleep = (ms) => page.waitForTimeout(ms)
+} = {}) {
+  const rows = 'div[data-convid], div[role="option"]';
+  const startedAt = Date.now();
+  const deadline = startedAt + Math.max(0, timeoutMs);
+  let lastError = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    try {
+      await page.waitForSelector(`${rows}, [aria-label*="message list" i] [role="listbox"]`, {
+        timeout: Math.min(4500, remaining)
+      });
+      if (attempt === 0 && typeof page.locator !== 'function') return { ready: true, attempts: attempt + 1, count: null };
+      // Selector-Präsenz reicht nach einem timeoutartigen Erst-Read nicht als Readiness-Beleg.
+      const count = await page.locator(rows).count().catch(() => null);
+      if (typeof count !== 'number' || count > 0) return { ready: true, attempts: attempt + 1, count };
+    } catch (error) {
+      lastError = error;
+    }
+    if (attempt < retries && Date.now() + pollMs < deadline) await sleep(pollMs);
+  }
+  const reason = lastError?.message ? ` (${String(lastError.message).slice(0, 160)})` : '';
+  throw new Error(`Nachrichtenliste nach ${Math.min(timeoutMs, Date.now() - startedAt)}ms nicht geladen${reason}.`);
+}
+
+export function extractDraftFieldsFromText(text) {
+  const lines = String(text || '').replace(/\r/g, '').split('\n');
+  const headers = { to: [], cc: [], from: [], subject: [] };
+  const rawHeaders = [];
+  let firstHeader = -1;
+  let lastHeader = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const match = lines[i].trim().match(/^(to|an|cc|kopie|from|von|subject|betreff):\s*(.*)$/i);
+    if (!match) continue;
+    const role = /^(to|an)$/i.test(match[1]) ? 'to'
+      : /^(cc|kopie)$/i.test(match[1]) ? 'cc'
+        : /^(from|von)$/i.test(match[1]) ? 'from' : 'subject';
+    headers[role].push(match[2].trim());
+    rawHeaders.push(lines[i].trim());
+    if (firstHeader < 0) firstHeader = i;
+    lastHeader = i;
+  }
+  if (firstHeader < 0) return { headers, rawHeaders, body: String(text || '').trim(), headersFound: false };
+  let bodyStart = lastHeader + 1;
+  while (bodyStart < lines.length && !lines[bodyStart].trim()) bodyStart++;
+  return { headers, rawHeaders, body: lines.slice(bodyStart).join('\n').trim(), headersFound: true };
+}
+
 // Dateinamen auf sichere, plattformneutrale Form kürzen (keine Pfad-Trenner,
 // keine Steuerzeichen, Längenlimit mit erhaltener Endung).
 function sanitizeFilename(name) {
@@ -402,6 +455,50 @@ export function evaluateDraftCcState({ requestedCc, recipients, repair = null, r
   };
 }
 
+function uniqueRecipientLabels(labels) {
+  const unique = [];
+  for (const label of Array.isArray(labels) ? labels : []) {
+    if (label && !recipientListContains(unique, label)) unique.push(label);
+  }
+  return unique;
+}
+
+export function buildReplyAllRecipientExpectation({ source, selfAddresses = [], requestedCc = '' } = {}) {
+  const seen = source?.rolesSeen || {};
+  if (!source || !selfAddresses.length || !seen.from || !seen.to || !seen.cc || !Array.isArray(source.from) || !source.from.length) return null;
+  const isSelf = (label) => recipientListContains(selfAddresses, label);
+  const to = uniqueRecipientLabels([...source.from, ...source.to].filter((label) => !isSelf(label)));
+  const cc = uniqueRecipientLabels([
+    ...source.cc.filter((label) => !isSelf(label)),
+    ...String(requestedCc || '').split(/[;,]+/).map((label) => label.trim()).filter(Boolean)
+  ]);
+  return to.length ? { to, cc } : null;
+}
+
+// Alle Quellempfänger muessen im richtigen Well stehen; die eigene Mailbox ist nirgends erlaubt.
+export function evaluateReplyAllRecipientState({ expected, recipients, selfAddresses = [] } = {}) {
+  const to = Array.isArray(recipients?.to) ? recipients.to : [];
+  const cc = Array.isArray(recipients?.cc) ? recipients.cc : [];
+  const requiredTo = Array.isArray(expected?.to) ? expected.to : [];
+  const requiredCc = Array.isArray(expected?.cc) ? expected.cc : [];
+  const selfPresent = [...to, ...cc].some((label) => recipientListContains(selfAddresses, label));
+  const toVerified = requiredTo.length > 0 && requiredTo.every((recipient) => recipientListContains(to, recipient));
+  const ccVerified = requiredCc.every((recipient) => recipientListContains(cc, recipient));
+  return { verified: Boolean(expected) && toVerified && ccVerified && !selfPresent, toVerified, ccVerified, selfPresent, recipients: { to, cc } };
+}
+
+// Nur Chips in eindeutigem An-/Cc-Well zählen; unbekannte Wells (auch Von) werden verworfen.
+export function extractRecipientWells(entries, selfAddresses = []) {
+  const out = { to: [], cc: [] };
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    const well = entry?.well;
+    const label = String(entry?.label || '').trim();
+    if (!label || (well !== 'to' && well !== 'cc')) continue;
+    out[well].push(label);
+  }
+  return out;
+}
+
 // Findet eine E-Mail-Adresse in freiem Suchtext (fuer den Sent-Enumeration-
 // Fallback: "Mail an uhk@example.de vom 12.10." -> "uhk@example.de").
 export function extractEmailLike(s) {
@@ -498,6 +595,17 @@ export function buildCalendarWeekUrl(realm, iso) {
   return `https://outlook.office.com/calendar/view/week?${realmParam}startdate=${iso}`;
 }
 
+// OWA-Date-Routen springen direkt zum sichtbaren Kalendertag. Die URL bleibt
+// nur ein Navigationsversuch; jeder Aufrufer muss den gerenderten Header prüfen.
+export function buildCalendarWeekDateUrl(realm, iso) {
+  const date = String(iso || '').slice(0, 10);
+  const parts = date.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!parts || Number(parts[2]) < 1 || Number(parts[2]) > 12 || Number(parts[3]) < 1 || Number(parts[3]) > new Date(Number(parts[1]), Number(parts[2]), 0).getDate()) throw new Error(`Ungültiges Kalenderdatum: "${iso}"`);
+  const [, year, month, day] = parts;
+  const realmParam = realm ? `?realm=${encodeURIComponent(realm)}` : '';
+  return `https://outlook.office.com/calendar/view/week/${year}/${Number(month)}/${Number(day)}${realmParam}`;
+}
+
 // Baut die URL der OWA-Kalender-MONATSANSICHT.
 //
 // Live-Befund 13.12.2026 (read-only Sonden): Der `startdate`-Parameter wird von
@@ -505,9 +613,16 @@ export function buildCalendarWeekUrl(realm, iso) {
 // startdate=2026-07-01 rendert weiter Dezember 2026). Die URL dient daher nur
 // dazu, die Monatsansicht ÜBERHAUPT zu öffnen — navigiert wird danach
 // ausschliesslich über die Monats-Nav-Buttons mit Header-Verifikation.
-export function buildCalendarMonthUrl(realm) {
-  const realmParam = realm ? `realm=${encodeURIComponent(realm)}&` : '';
-  return `https://outlook.office.com/calendar/view/month?${realmParam}`;
+export function buildCalendarMonthUrl(realm, iso = null) {
+  const realmParam = realm ? `?realm=${encodeURIComponent(realm)}` : '';
+  if (iso) {
+    const date = String(iso).slice(0, 10);
+    const parts = date.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!parts || Number(parts[2]) < 1 || Number(parts[2]) > 12 || Number(parts[3]) < 1 || Number(parts[3]) > new Date(Number(parts[1]), Number(parts[2]), 0).getDate()) throw new Error(`Ungültiges Kalenderdatum: "${iso}"`);
+    const [, year, month, day] = parts;
+    return `https://outlook.office.com/calendar/view/month/${year}/${Number(month)}/${Number(day)}${realmParam}`;
+  }
+  return `https://outlook.office.com/calendar/view/month${realm ? `?realm=${encodeURIComponent(realm)}` : ''}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -608,16 +723,34 @@ export function parseMonthHeaderText(text) {
   if (!text) return null;
   const t = String(text).replace(/\s+/g, ' ').trim();
   if (!t) return null;
-  if (/\bgo to\b/i.test(t)) return null;
-  if (/\bselected date\b/i.test(t)) return null;
-  const m = t.match(/([A-Za-zäöüÄÖÜß]{3,})\.?\s+(\d{4})/);
-  if (!m) return null;
-  const monthIdx = MONTH_NAMES[m[1].toLowerCase()];
-  if (monthIdx === undefined) return null;
-  const year = parseInt(m[2], 10);
+  // OWA kann statt des Monats-Headers das Day-Picker-Label "25, January,
+  // 2027" ausgeben; es nennt ein konkretes Datum, nicht den dargestellten Monat.
+  if (/^\d{1,2}\s*,\s*[\p{L}]{3,}\.?\s*,\s*\d{4}$/u.test(t)) return null;
+  if (/\b\d+\s+(?:events?|termine?)\b/i.test(t)) return null;
+  if (/\bgo to\b|\b(?:next|previous) month\b|\bgo to today\b/i.test(t)) return null;
+  if (/\bselected date\b|\b(?:today'?s|today) date\b/i.test(t)) return null;
+  if (/\b(?:zum?|gehe zu|nächste[rn]?|vorherige[rn]?|zurück)\b.{0,40}\bmonat\b/i.test(t)) return null;
+  if (/\b(?:ausgewähltes|gewähltes|heutiges) datum\b/i.test(t)) return null;
+  if (isCalendarEventLabel(t)) return null;
+  const yearFirst = t.match(/^(\d{4})\s+([\p{L}]{3,})\.?\s*,?.*$/u);
+  const m = yearFirst ? [yearFirst[0], yearFirst[2], yearFirst[1]]
+    : t.match(/^([\p{L}]{3,})\.?\s*,?\s+(\d{4})(?:\s*,.*)?$/u);
+  if (!m && /^(?:0?[1-9]|1[0-2])[/.\-]\d{4}$/.test(t)) return null;
+  const numeric = !m && (t.match(/(?:^|\b)(\d{4})[-/.](\d{1,2})(?:\b|$)/)
+    || t.match(/(?:^|\b)(\d{1,2})[-/.](\d{4})(?:\b|$)/));
+  if (!m && !numeric) return null;
+  const monthIdx = m ? MONTH_NAMES[m[1].toLowerCase()] : Number(numeric[1].length === 4 ? numeric[2] : numeric[1]) - 1;
+  if (monthIdx === undefined || monthIdx < 0 || monthIdx > 11) return null;
+  const year = parseInt(m ? (yearFirst ? yearFirst[1] : m[2]) : (numeric[1].length === 4 ? numeric[1] : numeric[2]), 10);
   if (!(year >= 1970 && year <= 2200)) return null;
   const span = monthSpan(year, monthIdx + 1);
   return { text: t.slice(0, 200), year, month: monthIdx + 1, startDate: span.startDate, endDate: span.endDate };
+}
+
+export function normalizeMonthLabel(text) {
+  const value = String(text || '').trim();
+  return value.replace(/^(\d{4})\s+([\p{L}]{3,})\b/u, '$2 $1')
+    .replace(/^(\p{L}{3,})\s+(\d{4})(?=,|$)/u, '$1 $2');
 }
 
 // Verifiziert, ob der angefragte Zeitraum von den TATSÄCHLICH verifizierten
@@ -637,7 +770,7 @@ export function verifyMonthCoverage({ startDate, endDate, renderedMonths = [] } 
     const span = (rm && rm.startDate && rm.endDate)
       ? { startDate: rm.startDate, endDate: rm.endDate }
       : monthSpan(rm && rm.year, rm && rm.month);
-    if (!span) continue;
+    if (!span || !/^\d{4}-\d{2}-01$/.test(span.startDate) || Number(span.endDate.slice(8, 10)) !== new Date(Number(span.startDate.slice(0, 4)), Number(span.startDate.slice(5, 7)), 0).getDate()) continue;
     for (const day of isoDayList(span.startDate, span.endDate)) covered.add(day);
   }
   const uncoveredRanges = [];
@@ -666,6 +799,10 @@ export function verifyMonthCoverage({ startDate, endDate, renderedMonths = [] } 
     coveredRanges,
     uncoveredRanges
   };
+}
+
+export function hasMonthExtractionMismatch(renderedMonths = []) {
+  return (renderedMonths || []).some((month) => Number(month?.eventNodesFound) > 0 && Number(month?.eventLabels) === 0);
 }
 
 // Monate im Bereich, die NICHT von `renderedMonths` abgedeckt sind (für die
@@ -698,6 +835,11 @@ export function resolveCalendarViewPlan({ start, end, view = 'auto' } = {}) {
   if (!valid) return { view: 'week', reason: 'invalid-range-defer-to-week', startDate, endDate, sameWeek: false, months: [] };
   if (sameWeek) return { view: 'week', reason: 'single-week', startDate, endDate, sameWeek, months };
   return { view: 'month', reason: 'multi-week', startDate, endDate, sameWeek, months };
+}
+
+export function shouldFallbackToMonth({ view = 'auto', error = '' } = {}) {
+  return ['auto', 'week'].includes(String(view || 'auto').toLowerCase())
+    && /(?:shows not the requested week|zeigt nicht die angefragte Woche)/i.test(String(error || ''));
 }
 
 // Liefert den Montag (OWA beginnt die Woche montags) der Woche, die das
@@ -764,7 +906,15 @@ const MONTH_NAMES = {
   september: 8, sep: 8, sept: 8,
   oktober: 9, october: 9, okt: 9, oct: 9,
   november: 10, nov: 10,
-  dezember: 11, december: 11, dez: 11, dec: 11
+  dezember: 11, december: 11, dez: 11, dec: 11,
+  janvier: 0, enero: 0, januari: 0,
+  février: 1, fevrier: 1, febrero: 1, februari: 1,
+  mars: 2, marzo: 2, maart: 2,
+  avril: 3, abril: 3,
+  juillet: 6, julio: 6, juli: 6,
+  août: 7, aout: 7, agosto: 7,
+  octobre: 9, octubre: 9, novembre: 10, noviembre: 10,
+  décembre: 11, decembre: 11, diciembre: 11
 };
 
 // Date -> ISO-Datumsstring 'YYYY-MM-DD' (lokale Kalenderkomponenten).
@@ -784,6 +934,33 @@ export function parseWeekHeaderText(text, now = new Date()) {
   if (!text) return null;
   const t = String(text).replace(/\s+/g, ' ').trim();
   const currentYear = now.getFullYear();
+
+  const enYearFirst = t.match(/(\d{4})\s*,?\s*([A-Za-zäöüÄÖÜß]{3,})\.?\s+(\d{1,2})\s*[–—-]\s*(\d{4})\s*,?\s*([A-Za-zäöüÄÖÜß]{3,})\.?\s+(\d{1,2})/);
+  if (enYearFirst) {
+    const startMonth = MONTH_NAMES[enYearFirst[2].toLowerCase()];
+    const endMonth = MONTH_NAMES[enYearFirst[5].toLowerCase()];
+    if (startMonth !== undefined && endMonth !== undefined) {
+      return {
+        startDate: toIsoDate(new Date(parseInt(enYearFirst[1], 10), startMonth, parseInt(enYearFirst[3], 10))),
+        endDate: toIsoDate(new Date(parseInt(enYearFirst[4], 10), endMonth, parseInt(enYearFirst[6], 10)))
+      };
+    }
+  }
+
+  const enYearFirstSameMonth = t.match(/^(\d{4})\s*,?\s*([A-Za-zäöüÄÖÜß]{3,})\.?\s+(\d{1,2})\s*[–—-]\s*(\d{1,2})(?:\b|,)/);
+  if (enYearFirstSameMonth) {
+    const year = Number(enYearFirstSameMonth[1]);
+    const month = MONTH_NAMES[enYearFirstSameMonth[2].toLowerCase()];
+    if (month !== undefined) {
+      const startDay = Number(enYearFirstSameMonth[3]);
+      const endDay = Number(enYearFirstSameMonth[4]);
+      const endYear = endDay < startDay ? year + 1 : year;
+      return {
+        startDate: toIsoDate(new Date(year, month, startDay)),
+        endDate: toIsoDate(new Date(endYear, month, endDay))
+      };
+    }
+  }
 
   // DE-Muster: "28. September – 4. Oktober 2026"
   const de = t.match(/(\d{1,2})\.\s*([A-Za-zäöüÄÖÜß]{3,})\.?(?:\s+(\d{4}))?\s*[–—-]\s*(\d{1,2})\.\s*([A-Za-zäöüÄÖÜß]{3,})\.?(?:\s+(\d{4}))?/);
@@ -2453,13 +2630,18 @@ export const MONTH_VIEW_MAX_CLICKS = 13;
 export async function readRenderedMonthView(page) {
   const collected = await page.evaluate(() => {
     const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
-    const out = { headers: [], pickers: [], collectError: null };
+    const out = { headers: [], pickers: [], candidates: [], collectError: null };
     try {
-      for (const el of document.querySelectorAll('[aria-label]')) {
-        const t = norm(el.getAttribute && el.getAttribute('aria-label'));
+      for (const el of document.querySelectorAll('[aria-label], h1, h2, [role="heading"]')) {
+        const aria = norm(el.getAttribute && el.getAttribute('aria-label'));
+        const t = aria || norm(el.innerText || el.textContent);
         if (!t) continue;
-        if (/jump to a specific date/i.test(t)) out.headers.push(t.slice(0, 200));
-        else if (/select to change the month/i.test(t)) out.pickers.push(t.slice(0, 200));
+        if ((/\b202[67]\b/.test(t) || /\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\b/i.test(t)) && out.candidates.length < 40) out.candidates.push(t.slice(0, 180));
+        const isHeader = /jump to|specific date|date range|month|monat|datum|date picker/i.test(t)
+          || /calendar.*(?:month|monat)|(?:month|monat).*calendar/i.test(t)
+          || ((el.matches?.('h1, h2, [role="heading"]') || Boolean(aria)) && /\b\d{4}\b/.test(t));
+        if (isHeader) out.headers.push(t.slice(0, 200));
+        else if (/^[\p{L}]{3,}\.?,?\s+\d{4}$/u.test(t)) out.headers.push(t.slice(0, 200));
       }
     } catch (e) {
       out.collectError = String((e && e.message) || e).slice(0, 160);
@@ -2468,7 +2650,7 @@ export async function readRenderedMonthView(page) {
   });
   const pick = (list, source) => {
     for (const text of list || []) {
-      const parsed = parseMonthHeaderText(text);
+      const parsed = parseMonthHeaderText(normalizeMonthLabel(text));
       if (parsed) return { ...parsed, source };
     }
     return null;
@@ -2479,6 +2661,9 @@ export async function readRenderedMonthView(page) {
   return {
     text: null, year: null, month: null, startDate: null, endDate: null,
     source: null,
+    headerCandidates: (collected && collected.headers) || [],
+    pickerCandidates: (collected && collected.pickers) || [],
+    candidates: (collected && collected.candidates) || [],
     readError: (collected && collected.collectError) || 'no-displayed-month-header'
   };
 }
@@ -2498,6 +2683,7 @@ export async function collectMonthCalendarLabels(page, { max = 400 } = {}) {
     const labels = [];
     const seen = new Set();
     const truncationMarkers = [];
+    let eventNodesFound = 0;
     for (const el of document.querySelectorAll('[aria-label]')) {
       const t = norm(el.getAttribute && el.getAttribute('aria-label'));
       if (!t) continue;
@@ -2507,6 +2693,7 @@ export async function collectMonthCalendarLabels(page, { max = 400 } = {}) {
       }
       const isEvent = re.timeRange.test(t) || re.allDay.test(t);
       if (!isEvent) continue;
+      eventNodesFound++;
       // Ein Label ohne Datum ist für den Parser wertlos (gleiche Regel wie in
       // der Wochenansicht) — es zählt nicht als gefundener Termin.
       if (!re.dateish.test(t)) continue;
@@ -2515,7 +2702,7 @@ export async function collectMonthCalendarLabels(page, { max = 400 } = {}) {
       labels.push(t);
       if (labels.length >= maxLabels) break;
     }
-    return { labels, truncationMarkers, collectError: null };
+    return { labels, truncationMarkers, eventNodesFound, collectError: null };
   }, { pats: EVENT_LABEL_PATTERNS, maxLabels: max });
 }
 
@@ -3418,6 +3605,10 @@ export function renderedWeekContains(rendered, dateIso) {
     rendered && rendered.startDate && rendered.endDate && dateIso &&
     rendered.startDate <= dateIso && dateIso <= rendered.endDate
   );
+}
+
+export function renderedWeekContainsRange(rendered, startDate, endDate) {
+  return Boolean(renderedWeekContains(rendered, startDate) && renderedWeekContains(rendered, endDate));
 }
 
 // ---------------------------------------------------------------------------
@@ -5474,7 +5665,7 @@ export class OwaClient {
     };
   }
 
-  async createCalendarEvent({ subject, start, end, body, is_all_day = false, timezone = 'Europe/Berlin', transparency = 'busy' } = {}) {
+  async createCalendarEvent({ subject, start, end, body, is_all_day = false, timezone = 'Europe/Berlin', transparency = 'busy', attendees = [], optional_attendees = [], teams_meeting = false } = {}) {
     if (!subject || typeof subject !== 'string' || subject.trim().length === 0) {
       throw new Error('Parameter "subject" ist erforderlich und darf nicht leer sein.');
     }
@@ -5553,8 +5744,127 @@ export class OwaClient {
       }
     }
 
-    // Speichern
-    await activePage.keyboard.press('Control+s');
+    // Teilnehmer (attendees) eintragen, falls angegeben
+    const attendeeList = Array.isArray(attendees)
+      ? attendees.map(a => String(a || '').trim()).filter(Boolean)
+      : [];
+    let attendeesAdded = 0;
+    if (attendeeList.length > 0) {
+      const attendeesInput = await activePage.waitForSelector(
+        '[aria-label*="Invite required attendees" i], [aria-label*="Erforderliche Teilnehmer" i], [aria-label*="Invite attendees" i], [aria-label*="Teilnehmer" i], input[placeholder*="Teilnehmer" i], input[placeholder*="Invite" i]',
+        { timeout: 8000 }
+      ).catch(() => null);
+      if (attendeesInput) {
+        for (const email of attendeeList) {
+          await attendeesInput.click();
+          await activePage.waitForTimeout(200);
+          await activePage.keyboard.type(email, { delay: 20 });
+          await activePage.waitForTimeout(500);
+          await activePage.keyboard.press('Enter');
+          await activePage.waitForTimeout(400);
+          attendeesAdded++;
+        }
+      }
+    }
+
+    // Optionale Teilnehmer (Outlook: "Optional"/CC der Besprechungsanfrage)
+    const optionalList = Array.isArray(optional_attendees)
+      ? optional_attendees.map(a => String(a || '').trim()).filter(Boolean)
+      : [];
+    let optionalAttendeesAdded = 0;
+    if (optionalList.length > 0) {
+      const OPTIONAL_SELECTOR = '[aria-label*="Optionale Teilnehmer" i], [aria-label*="Optional attendees" i], input[placeholder*="Optionale" i], input[placeholder*="Optional" i]';
+      let optionalInput = await activePage.waitForSelector(OPTIONAL_SELECTOR, { timeout: 4000, state: 'visible' }).catch(() => null);
+      if (!optionalInput) {
+        // OWA blendet das Optional-Feld erst nach Aufklappen der Teilnehmer-Zeile ein
+        const expandBtn = await activePage.waitForSelector(
+          'button[aria-label*="Teilnehmer" i], button[aria-label*="attendees" i], [role="button"][aria-label*="Teilnehmer" i]',
+          { timeout: 2500 }
+        ).catch(() => null);
+        if (expandBtn) {
+          await expandBtn.click().catch(() => {});
+          await activePage.waitForTimeout(600);
+          optionalInput = await activePage.waitForSelector(OPTIONAL_SELECTOR, { timeout: 4000, state: 'visible' }).catch(() => null);
+        }
+      }
+      if (optionalInput) {
+        for (const email of optionalList) {
+          await optionalInput.click();
+          await activePage.waitForTimeout(200);
+          await activePage.keyboard.type(email, { delay: 20 });
+          await activePage.waitForTimeout(500);
+          await activePage.keyboard.press('Enter');
+          await activePage.waitForTimeout(400);
+          optionalAttendeesAdded++;
+        }
+      }
+    }
+
+    // Teams-Besprechung aktivieren, falls gewünscht
+    let teamsMeetingSet = false;
+    if (teams_meeting) {
+      const teamsToggle = await activePage.waitForSelector(
+        'button[role="switch"][aria-label*="Teams" i], input[type="checkbox"][aria-label*="Teams" i], button[aria-label*="Teams-Besprechung" i], button[aria-label*="Teams meeting" i]',
+        { timeout: 6000 }
+      ).catch(() => null);
+      if (teamsToggle) {
+        const checked = await teamsToggle.getAttribute('aria-checked');
+        if (checked !== 'true') {
+          await teamsToggle.click();
+          await activePage.waitForTimeout(600);
+        }
+        teamsMeetingSet = true;
+      }
+    }
+
+    // Speichern bzw. Senden (wenn Teilnehmer vorhanden sind)
+    let sent = false;
+    let sendMethod = 'none';
+    if (attendeeList.length > 0) {
+      // Senden-Button: OWA rendert je nach Build aria-label, title oder reinen Textknoten
+      const SEND_SELECTOR = [
+        'button[aria-label="Senden"]',
+        'button[aria-label="Send"]',
+        'button[aria-label^="Senden" i]',
+        'button[aria-label^="Send" i]',
+        'button[title="Senden"]',
+        'button[title="Send"]',
+        '[role="button"][aria-label^="Senden" i]',
+        '[role="button"][aria-label^="Send" i]'
+      ].join(', ');
+      let sendBtn = await activePage.waitForSelector(SEND_SELECTOR, { timeout: 6000, state: 'visible' }).catch(() => null);
+      if (!sendBtn) {
+        const byText = activePage.locator('button:has-text("Senden"), button:has-text("Send"), [role="button"]:has-text("Senden")').first();
+        const count = await byText.count().catch(() => 0);
+        if (count > 0) sendBtn = await byText.elementHandle().catch(() => null);
+      }
+      if (sendBtn) {
+        await sendBtn.click().catch(() => {});
+        await activePage.waitForTimeout(2000);
+        sent = true;
+        sendMethod = 'button';
+      }
+      if (!sent) {
+        // Strg+Enter ist der belegte OWA-Send-Shortcut; Strg+S speichert nur den Entwurf
+        await activePage.keyboard.press('Control+Enter');
+        await activePage.waitForTimeout(2500);
+        const stillDraft = await activePage.evaluate(() => {
+          const t = document.body ? document.body.innerText : '';
+          return /\[Draft\]|\[Entwurf\]/i.test(t);
+        }).catch(() => true);
+        if (!stillDraft) {
+          sent = true;
+          sendMethod = 'ctrl+enter';
+        }
+      }
+      if (!sent) {
+        await activePage.keyboard.press('Control+s');
+        sendMethod = 'draft-saved';
+      }
+    } else {
+      await activePage.keyboard.press('Control+s');
+      sendMethod = 'draft-saved';
+    }
     await activePage.waitForTimeout(3000);
 
     return {
@@ -5564,7 +5874,17 @@ export class OwaClient {
       end: endDt || end,
       is_all_day,
       transparency,
-      message: `Firmenkalender-Eintrag "${subject}" wurde in Outlook gespeichert (${transparency}). Bitte im Kalender kurz gegenprüfen.`
+      attendees: attendeeList,
+      attendeesAdded,
+      optional_attendees: optionalList,
+      optionalAttendeesAdded,
+      teams_meeting,
+      teamsMeetingSet,
+      sent,
+      sendMethod,
+      message: attendeeList.length > 0
+        ? `Kalender-Einladung "${subject}" wurde ${sent ? 'VERSENDET' : 'NICHT versendet (nur Entwurf)'} (Teilnehmer: ${attendeesAdded}/${attendeeList.length}, optional: ${optionalAttendeesAdded}/${optionalList.length}, Teams: ${teamsMeetingSet}, Methode: ${sendMethod}).`
+        : `Firmenkalender-Eintrag "${subject}" wurde in Outlook gespeichert (${transparency}). Bitte im Kalender kurz gegenprüfen.`
     };
   }
 
@@ -6848,9 +7168,7 @@ export class OwaClient {
     try {
       return await this._listCalendarEventsWeek({ start, end, plan });
     } catch (e) {
-      const autoFallback = String(view || 'auto').toLowerCase() === 'auto'
-        && /zeigt nicht die angefragte Woche/i.test(String((e && e.message) || ''));
-      if (!autoFallback) throw e;
+      if (!shouldFallbackToMonth({ view, error: e?.message })) throw e;
       // Ehrlicher Fallback: der Wochenpfad konnte die Woche nicht beweisen.
       // Die Monatsansicht liest denselben Zeitraum und meldet ihre eigene
       // Verifikation (rangeVerified) — nichts wird beschönigt.
@@ -6859,7 +7177,12 @@ export class OwaClient {
       res.weekPathFallback = { reason: (e && e.message || '').slice(0, 300) };
       res.note += ' HINWEIS: Wochenansicht konnte die Zielwoche nicht verifizieren — ';
       res.note += 'Fallback auf die Monatsansicht.';
-      return res;
+      if (res.rangeVerified) return res;
+      const weekRetry = await this._listCalendarEventsWeek({ start, end, plan: { ...plan, view: 'week' } }).catch((retryError) => ({ retryError }));
+      if (weekRetry?.retryError) return res;
+      weekRetry.weekPathFallback = { reason: 'month-path-unverified', month: res.monthNavigation };
+      weekRetry.note += ' HINWEIS: Monatsansicht unverifiziert; Wochenansicht erneut über den sichtbaren Header geprüft.';
+      return weekRetry.rangeVerified ? weekRetry : { ...res, weekPathFallback: weekRetry.weekPathFallback, note: `${res.note} ${weekRetry.note}` };
     }
   }
 
@@ -6887,7 +7210,9 @@ export class OwaClient {
       throw new Error(`Parameter "start" ist kein gültiges ISO-Datum: "${start}".`);
     }
 
-    const optimizedUrl = buildCalendarWeekUrl(this.realm, mondayIso);
+    const optimizedUrl = buildCalendarWeekDateUrl(this.realm, rangeStartDate);
+    const rangeMondayIso = mondayOfIsoDate(rangeStartDate);
+    const legacyOptimizedUrl = buildCalendarWeekUrl(this.realm, mondayIso);
     const provenUrl = this.realm
       ? `https://outlook.office.com/calendar/view/week?realm=${encodeURIComponent(this.realm)}`
       : 'https://outlook.office.com/calendar/view/week';
@@ -6957,6 +7282,29 @@ export class OwaClient {
     };
 
     await waitForCalendarRendered(phase(8000));
+    if (!renderedWeekContains(rendered, rangeStartDate) && remaining() > 12000) {
+      // Deeplink-Routen variieren pro Realm/OWA-Build; Woche bleibt stets per Header belegt.
+      await gotoCalendar(legacyOptimizedUrl);
+      await waitForCalendarRendered(phase(6500));
+    }
+    if (!renderedWeekContains(rendered, rangeStartDate) && remaining() > 10000) {
+      const dateRoute = buildCalendarWeekDateUrl(this.realm, rangeStartDate);
+      await gotoCalendar(dateRoute);
+      await waitForCalendarRendered(phase(6000));
+    }
+
+    // Der Datums-Deeplink kann beim vorhandenen Client-State ignoriert werden.
+    // Der Monatssprung ist OWA-seitig ebenfalls eine direkte navigierbare Route;
+    // Wochen-/Tagesansicht wird nachher weiter ausschließlich am Header bewiesen.
+    if (!renderedWeekContains(rendered, rangeStartDate) && remaining() > 16000) {
+      const monthRoute = buildCalendarMonthUrl(this.realm, rangeStartDate);
+      await gotoCalendar(monthRoute);
+      await waitForCalendarRendered(phase(7000));
+      if (!renderedWeekContains(rendered, rangeStartDate) && remaining() > 7000) {
+        await gotoCalendar(buildCalendarWeekDateUrl(this.realm, rangeMondayIso));
+        await waitForCalendarRendered(phase(6000));
+      }
+    }
 
     let hasEvents = Boolean(rendered.startDate);
     const weekButtonProbe = [];
@@ -7010,7 +7358,9 @@ export class OwaClient {
       );
       if (deltaWeeks === 0) break;
       if (buttonClicks >= MAX_BUTTON_CLICKS) { abortReason = 'max-clicks'; break; }
-      if (Math.abs(deltaWeeks) > MAX_BUTTON_CLICKS) { abortReason = 'too-far'; break; }
+      if (Math.abs(deltaWeeks) > MAX_BUTTON_CLICKS) {
+        if (remaining() < CLICK_COST_MS) { abortReason = 'budget'; break; }
+      }
       if (remaining() < CLICK_COST_MS) { abortReason = 'budget'; break; }
       const direction = Math.sign(deltaWeeks);
       if (!canClickSameDirection({ lastClickDirection, direction, weekConfirmedAfterClick })) {
@@ -7126,7 +7476,9 @@ export class OwaClient {
     // EINE Woche. Liegt der angefragte Zeitraum darüber hinaus, ist die Liste
     // eine Teilmenge — das wird jetzt ausgewiesen statt stillschweigend
     // gemeldet (der eigentliche Fehler: 07.–31.12. lieferte nur 07.–13.12.).
-    const renderedWeekEnd = rendered.endDate || (rendered.startDate ? addIsoDays(rendered.startDate, 6) : null);
+    const renderedWeekEnd = rendered.endDate && rendered.endDate >= rendered.startDate
+      ? rendered.endDate
+      : (rendered.startDate ? addIsoDays(rendered.startDate, 6) : null);
     const rangeStartMs2 = new Date(`${rangeStartDate}T00:00:00`).getTime();
     const rangeEndMs2 = new Date(`${rangeEndDate}T00:00:00`).getTime();
     const uncoveredRanges = [];
@@ -7140,7 +7492,8 @@ export class OwaClient {
     } else {
       uncoveredRanges.push({ from: rangeStartDate, to: rangeEndDate });
     }
-    const rangeVerified = weekVerified && uncoveredRanges.length === 0;
+    const rangeVerified = weekVerified && renderedWeekContainsRange(rendered, rangeStartDate, rangeEndDate)
+      && uncoveredRanges.length === 0 && eventElementsFound > 0;
 
     const result = {
       status: 'ok',
@@ -7151,7 +7504,7 @@ export class OwaClient {
       renderedWeek: {
         text: rendered.text,
         startDate: rendered.startDate,
-        endDate: rendered.endDate
+        endDate: renderedWeekEnd
       },
       renderedMonths: [],
       rangeVerified,
@@ -7179,6 +7532,9 @@ export class OwaClient {
     }
     if (dataQuality !== 'verified') {
       result.note += ' WARNUNG: Woche/Event-Grid nicht vollständig verifizierbar — Liste ggf. unvollständig.';
+    }
+    if (eventElementsFound === 0) {
+      result.note += ' WARNUNG: Keine Event-Knoten im sichtbaren Wochenraster; leeres Ergebnis ist nicht verifiziert.';
     }
     if (eventSettlement.skipped) {
       result.note += ' HINWEIS: Event-Settlement übersprungen (Restbudget zu knapp) — Liste ggf. unvollständig.';
@@ -7236,7 +7592,8 @@ export class OwaClient {
     const deadline = Date.now() + MONTH_VIEW_TOTAL_BUDGET_MS;
     const remaining = () => deadline - Date.now();
 
-    const monthUrl = buildCalendarMonthUrl(this.realm);
+    const monthUrl = buildCalendarMonthUrl(this.realm, rangeStartDate);
+    const legacyMonthUrl = buildCalendarMonthUrl(this.realm);
     const provenUrl = this.realm
       ? `https://outlook.office.com/calendar/view/month?realm=${encodeURIComponent(this.realm)}`
       : 'https://outlook.office.com/calendar/view/month';
@@ -7278,6 +7635,14 @@ export class OwaClient {
     };
 
     let rendered = await waitForMonthRendered(9000);
+    if (!rendered?.startDate && remaining() > 12000) {
+      onCalendar = await gotoCalendar(legacyMonthUrl);
+      if (onCalendar) rendered = await waitForMonthRendered(Math.min(7000, Math.max(0, remaining())));
+    }
+    if (rendered?.startDate && (rendered.year !== cappedMonths[0].year || rendered.month !== cappedMonths[0].month)) {
+      onCalendar = await gotoCalendar(legacyMonthUrl);
+      if (onCalendar) rendered = await waitForMonthRendered(Math.min(7000, Math.max(0, remaining())));
+    }
 
     const renderedMonths = [];
     const monthNavigation = [];
@@ -7290,17 +7655,28 @@ export class OwaClient {
         monthNavigation.push({ year: target.year, month: target.month, status: 'budget-vor-start', clicks: [] });
         break;
       }
-      const nav = await navigateToMonthView(page, target, {
+      let nav = await navigateToMonthView(page, target, {
         readMonth: () => readRenderedMonthView(page),
         sleep: (ms) => page.waitForTimeout(ms),
         clickWaitMs: Math.min(MONTH_CLICK_RENDER_WAIT_MS, Math.max(500, remaining())),
         budgetMs: Math.max(0, remaining() - 2500)
       });
+      // Nach einem Monatswechsel steht gelegentlich kurz das ausgewählte
+      // Tagesdatum anstelle des Monatskopfs. Nur neu einlesen, nie daraus raten.
+      if (!nav.verified && nav.status === 'month-header-unreadable' && remaining() > 2500) {
+        const recovered = await readRenderedMonthView(page);
+        if (recovered?.startDate && recovered.year === target.year && recovered.month === target.month) {
+          nav = { ...nav, verified: true, status: 'reached', displayed: recovered };
+        }
+      }
       monthNavigation.push({
         year: target.year,
         month: target.month,
         status: nav.status,
         clicks: nav.clicks,
+        headerCandidates: nav.displayed?.headerCandidates || [],
+        pickerCandidates: nav.displayed?.pickerCandidates || [],
+        candidates: nav.displayed?.candidates || [],
         displayed: nav.displayed && nav.displayed.year
           ? `${nav.displayed.year}-${String(nav.displayed.month).padStart(2, '0')}`
           : null
@@ -7344,14 +7720,16 @@ export class OwaClient {
         startDate: nav.displayed.startDate,
         endDate: nav.displayed.endDate,
         source: nav.displayed.source || null,
-        eventLabels: (collected.labels || []).length
+        eventLabels: (collected.labels || []).length,
+        eventNodesFound: Number(collected.eventNodesFound) || 0
       });
     }
 
     const coverage = verifyMonthCoverage({ startDate: rangeStartDate, endDate: rangeEndDate, renderedMonths });
     const missing = missingMonths({ startDate: rangeStartDate, endDate: rangeEndDate, renderedMonths });
     const truncationDetected = truncationMarkers.length > 0;
-    const rangeVerified = coverage.rangeVerified && !truncationDetected;
+    const extractionMismatch = hasMonthExtractionMismatch(renderedMonths);
+    const rangeVerified = coverage.rangeVerified && !truncationDetected && !extractionMismatch;
 
     const startMs = new Date(String(startDt).includes('T') ? startDt : `${rangeStartDate}T00:00:00`).getTime();
     const endMs = new Date(String(endDt).includes('T') ? endDt : `${rangeEndDate}T23:59:59`).getTime();
@@ -7417,6 +7795,9 @@ export class OwaClient {
     if (truncationDetected) {
       result.note += ` WARNUNG: Monatsansicht zeigt "+N more"-Aufklapper (${truncationMarkers.length}) — ` +
         `an diesen Tagen können weitere Termine verborgen sein (Liste ggf. unvollständig).`;
+    }
+    if (extractionMismatch) {
+      result.note += ' WARNUNG: Event-Knoten im Monatsraster, aber keine Event-Labels extrahiert; Bereich nicht verifiziert.';
     }
     if (eventElementsFound > 0 && events.length === 0) {
       result.note += ` HINWEIS: ${eventElementsFound} Termin-Labels in den gelesenen Monaten, aber keine im angefragten Zeitraum.`;
@@ -7866,13 +8247,15 @@ export class OwaClient {
     // "Target page closed", "Target closed" oder "Target page, context or
     // browser has been closed" — alle drei plus die Evaluate-/Navigation-
     // Formen sind transient (Befund 15.10.2026).
-    const TRANSIENT = /target page closed|target closed|target page, context or browser has been closed|page has been closed|browser has been closed|session closed|navigation destroyed|execution context was destroyed|net::err_aborted/i;
+    const TRANSIENT = /target page closed|target closed|target page, context or browser has been closed|page has been closed|browser has been closed|session closed|navigation destroyed|execution context was destroyed|net::err_aborted|nachrichtenliste .* nicht geladen|waiting for message list|message list.*timeout/i;
     let lastErr = null;
     for (let attempt = 0; attempt <= retries; attempt++) {
       if (attempt > 0) {
         // Sauberer Restart vor dem nächsten Versuch (Session bleibt im Profil)
-        await browserManager.close().catch(() => null);
-        await new Promise((r) => setTimeout(r, 1500));
+        if (!/message list|nachrichtenliste/i.test(String(lastErr?.message || ''))) {
+          await browserManager.close().catch(() => null);
+          await new Promise((r) => setTimeout(r, 1500));
+        }
       }
       try {
         return await fn(attempt);
@@ -7882,9 +8265,7 @@ export class OwaClient {
         if (!TRANSIENT.test(msg) || attempt === retries) break;
       }
     }
-    if (lastErr) {
-      lastErr.message = `${label} (nach ${retries} Restart-Retries): ${lastErr.message}`;
-    }
+    if (lastErr) lastErr.message = `${label} (nach ${retries} Restart-Retries): ${lastErr.message}`;
     throw lastErr;
   }
 
@@ -8102,7 +8483,7 @@ export class OwaClient {
   // Einzelmails ohne Karten-Stapel fallen auf das alte Ganz-Pane-Rendering
   // zurueck. Rueckgabe ist abwaertskompatibel (title/teamsMeetings/
   // contentMarkdown) plus optionale Konversations-Metadaten.
-  async _renderReadingPane(page, { messageIndex = null } = {}) {
+  async _renderReadingPane(page, { messageIndex = null, preferDraft = false } = {}) {
     const paneSel = 'div[role="main"], div[aria-label="Reading Pane"], div[aria-label="Lesebereich"], div.ItemPartView';
     const readingPane = await page.waitForSelector(paneSel, { timeout: 10000 });
     if (!readingPane) {
@@ -8118,6 +8499,7 @@ export class OwaClient {
     // die Serialisierungsgrenze referenziert werden.
     let meta = null;
     for (let attempt = 0; attempt < 3; attempt++) {
+      await page.waitForSelector(paneSel, { timeout: 9000 }).catch(() => null);
       meta = await page.evaluate(() => {
         const pane = document.querySelector('div[role="main"], div[aria-label="Reading Pane"], div[aria-label="Lesebereich"], div.ItemPartView');
         if (!pane) return { found: false, reason: 'no-reading-pane' };
@@ -8142,7 +8524,20 @@ export class OwaClient {
             best = { el: c, withDate };
           }
         }
-        if (!best) return { found: false, reason: 'no-conversation-stack' };
+        if (!best) {
+          const draft = /\[Draft\]|hasn.{0,1}t been sent|wurde nicht gesendet|nicht gesendet/i.test(pane.innerText || '');
+          const bodySel = '[contenteditable="true"][aria-label*="Message body" i], [contenteditable="true"][aria-label*="Nachrichtentext" i], div[role="textbox"][aria-label*="Message body" i], div[role="textbox"][aria-label*="Nachrichtentext" i]';
+          const editor = pane.querySelector(bodySel);
+          if (draft && editor) {
+            const fields = [];
+            for (const el of pane.querySelectorAll('[aria-label], [title]')) {
+              const label = [el.getAttribute('aria-label'), el.getAttribute('title'), el.innerText].filter(Boolean).join(' ').trim();
+              if (/^(to|an|cc|kopie|from|von|subject|betreff)\b/i.test(label)) fields.push(label.slice(0, 240));
+            }
+            return { draft: true, draftBody: (editor.innerText || editor.textContent || '').trim(), draftFields: Array.from(new Set(fields)) };
+          }
+          return { found: false, reason: 'no-conversation-stack', draft };
+        }
         // Container-Pfad (Kind-Indizes von pane abwaerts) fuer den zweiten
         // Read — der braucht dann NICHT neu zu detektieren.
         const containerPath = [];
@@ -8184,7 +8579,43 @@ export class OwaClient {
         return { found: true, cardCount: cards.length, containerPath, cards };
       }).catch(() => null);
       if (meta && meta.found) break;
+      if (meta?.draft && meta.draftBody) break;
       if (attempt < 2) await page.waitForTimeout(1200);
+    }
+
+    if (meta?.draft) {
+      const editButton = await page.$(
+        'button[aria-label*="Entwurf bearbeiten" i], button[aria-label*="Edit draft" i], ' +
+        'button[title*="Entwurf bearbeiten" i], button[title*="Edit draft" i]'
+      ).catch(() => null);
+      if (editButton) {
+        await editButton.click().catch(() => null);
+        await page.waitForTimeout(500);
+      }
+      const editor = await page.waitForSelector(
+        '[contenteditable="true"][aria-label*="Message body" i], [contenteditable="true"][aria-label*="Nachrichtentext" i], div[role="textbox"][aria-label*="Message body" i], div[role="textbox"][aria-label*="Nachrichtentext" i]',
+        { timeout: 3500 }
+      ).catch(() => null);
+      const draftBody = editor ? (await editor.innerText().catch(() => '')) : meta.draftBody || '';
+      const recipients = editor ? await this._extractRecipientsFromCompose(page) : null;
+      const draftFields = [
+        ...(recipients?.to?.length ? [`To: ${recipients.to.join('; ')}`] : []),
+        ...(recipients?.cc?.length ? [`Cc: ${recipients.cc.join('; ')}`] : []),
+        ...(title ? [`Subject: ${title}`] : []),
+        ...(meta.draftFields || [])
+      ];
+      const extracted = extractDraftFieldsFromText(`${draftFields.join('\n')}\n\n${draftBody}`);
+      return {
+        title,
+        teamsMeetings: teamsLinks,
+        contentMarkdown: turndown.turndown(draftBody || await readingPane.innerHTML().catch(() => '')),
+        renderStrategy: editor ? 'draft-compose-readonly' : 'draft-card',
+        draft: true,
+        draftBody: extracted.body,
+        draftHeaders: extracted.rawHeaders,
+        draftFields,
+        ...(recipients ? { recipients } : {})
+      };
     }
 
     // Karten-Stapel mit >= 2 Karten -> Konversation: Zielkarte auswaehlen.
@@ -8204,7 +8635,7 @@ export class OwaClient {
       const wanted = (typeof messageIndex === 'number' && messageIndex >= 0 && messageIndex < order.length)
         ? order[messageIndex]
         : null;
-      const targetEntry = wanted || (() => {
+      const targetEntry = wanted || (preferDraft ? order.find((entry) => entry.c.isDraft) : null) || (() => {
         // Defekt A: Standard = neueste SENDENDE Nachricht (kein Draft).
         const idx = selectConversationTargetIndex(cards);
         return idx >= 0 ? { c: cards[idx], i: idx } : order[0];
@@ -8226,6 +8657,7 @@ export class OwaClient {
         return {
           found: true,
           signature: ((k.innerText || '') || '').replace(/\s+/g, ' ').trim().slice(0, 60),
+          text: (k.innerText || '').trim(),
           html: k.innerHTML || ''
         };
       }, { containerPath: meta.containerPath, domIndex }).catch(() => null);
@@ -8235,6 +8667,48 @@ export class OwaClient {
         // den Ganz-Pane-Fallback fallen.
         const expected = (targetEntry.c.preview || '').slice(0, 60);
         if (expected && sel.signature === expected) {
+          if (targetEntry.c.isDraft) {
+            const editButton = await page.$(
+              'button[aria-label*="Entwurf bearbeiten" i], button[aria-label*="Edit draft" i], ' +
+              'button[title*="Entwurf bearbeiten" i], button[title*="Edit draft" i]'
+            ).catch(() => null);
+            if (editButton) {
+              await editButton.click().catch(() => null);
+              const editor = await page.waitForSelector(
+                '[contenteditable="true"][aria-label*="Message body" i], [contenteditable="true"][aria-label*="Nachrichtentext" i], div[role="textbox"][aria-label*="Message body" i], div[role="textbox"][aria-label*="Nachrichtentext" i]',
+                { timeout: 6000 }
+              ).catch(() => null);
+              if (editor) {
+                const draftBody = await editor.innerText().catch(() => '');
+                const recipients = await this._extractRecipientsFromCompose(page);
+                const draftHeaders = [
+                  ...(recipients.to.length ? [`To: ${recipients.to.join('; ')}`] : []),
+                  ...(recipients.cc.length ? [`Cc: ${recipients.cc.join('; ')}`] : []),
+                  ...(title ? [`Subject: ${title}`] : [])
+                ];
+                return {
+                  title,
+                  teamsMeetings: teamsLinks,
+                  contentMarkdown: turndown.turndown(draftBody),
+                  renderStrategy: 'draft-compose-readonly',
+                  draft: true,
+                  draftBody: draftBody.trim(),
+                  draftHeaders,
+                  recipients
+                };
+              }
+            }
+            const draft = extractDraftFieldsFromText(sel.text);
+            return {
+              title,
+              teamsMeetings: teamsLinks,
+              contentMarkdown: turndown.turndown(sel.html),
+              renderStrategy: 'draft-card',
+              draft: true,
+              draftBody: draft.body,
+              draftHeaders: draft.headers
+            };
+          }
           return {
             title,
             teamsMeetings: teamsLinks,
@@ -8273,7 +8747,8 @@ export class OwaClient {
   async _getEmailDetailsInner(indexOrId = 0, { messageIndex = null } = {}) {
     const page = await this.getPage(true);
 
-    await page.waitForSelector('div[data-convid], div[role="option"]', { timeout: 15000 });
+    if (typeof page.locator === 'function' && typeof page.locator('div[data-convid], div[role="option"]')?.count === 'function') await waitForMessageList(page);
+    else await page.waitForSelector('div[data-convid], div[role="option"]', { timeout: 15000 });
 
     // ID-Pfad (Runde 2, Live-Befund 05.11.2026): Auf 3 IDENTISCHE get_email-Calls
     // mit derselben Conversation-ID wurde jedes Mal eine ANDERE, fremde Mail
@@ -8294,7 +8769,10 @@ export class OwaClient {
         );
       }
       await page.waitForTimeout(2000);
-      return this._renderReadingPane(page, { messageIndex });
+      return this._renderReadingPane(page, {
+        messageIndex,
+        preferDraft: /\/mail\/drafts(?:[/?#]|$)/i.test(typeof page.url === 'function' ? page.url() : '')
+      });
     }
 
     const rows = await page.$$('div[data-convid], div[role="option"]');
@@ -8464,12 +8942,13 @@ export class OwaClient {
     // dass der MCP-Client mit Timeout -32001 abbrach (Fehlerbild 24.09.2026). Mit Deadline
     // werfen wir stattdessen einen sauberen, recoverbaren Fehler.
     const deadline = Date.now() + timeoutMs;
+    if (typeof page.locator === 'function' && typeof page.locator('div[data-convid], div[role="option"]')?.count === 'function') await waitForMessageList(page, { timeoutMs: Math.min(12000, timeoutMs) });
 
     const readPane = async () => {
       // Defekt A (05.11.2026): auch dieser Pfad renderte bei Konversationen die
       // gesamte Karten-Historie (aelteste zuerst). Derselbe Renderer wie
       // outlook_get_email: Standard = neueste sendende Karte der Konversation.
-      return this._renderReadingPane(page);
+      return this._renderReadingPane(page, { preferDraft: resolveFolder(folder) === 'drafts' || /\/mail\/(?:drafts|deleteditems)(?:[/?#]|$)/i.test(page.url() || '') });
     };
 
     // Playwright-Locator auf die conversation-ID: deutlich weniger CDP-Round-Trips als
@@ -9768,6 +10247,17 @@ export class OwaClient {
     await page.waitForTimeout(1500);
 
     const emailSubject = await readingPane.$eval('h1, h2, [role="heading"]', el => el.innerText).catch(() => '');
+    // Die Original-To-Empfänger kommen aus der konkret geöffneten Quellmail,
+    // nicht aus Parametern oder globalen Persona-Chips. Unklare Zuordnung bleibt leer.
+    const sourceRecipients = isReplyAll
+      ? await this._extractSourceRecipients(page).catch(() => null)
+      : [];
+    const ownMailbox = isReplyAll
+      ? await this._extractOwnMailboxAddress(page).catch(() => null)
+      : null;
+    const expectedReplyAll = isReplyAll
+      ? buildReplyAllRecipientExpectation({ source: sourceRecipients, selfAddresses: ownMailbox ? [ownMailbox] : [], requestedCc: cc })
+      : null;
 
     let replyTargetAssertion = null;
     // REPLY-ZIEL-ASSERTION (Sicherheitsgate, Befund 15.10.2026): Bevor geantwortet
@@ -10135,6 +10625,14 @@ export class OwaClient {
       }
     }
 
+    const replyAllRecipientState = isReplyAll
+      ? evaluateReplyAllRecipientState({
+          expected: expectedReplyAll,
+          recipients: ccState?.recipients || persistedRecipients,
+          selfAddresses: ownMailbox ? [ownMailbox] : []
+        })
+      : null;
+
     const ccMeta = ccState ? {
       ccRequested: ccRequested,
       ccPersisted: ccState.ccPersisted,
@@ -10166,6 +10664,21 @@ export class OwaClient {
           `ggf. neu anlegen. Grund: ${persistedDetail} | Soll/Ist: ` +
           `${JSON.stringify(persisted.diff || buildBodySollIstDiff(body, ''))}`,
         diagnostics: { insertionVerification, persistedDetail }
+      };
+    }
+
+    if (replyAllRecipientState && !replyAllRecipientState.verified) {
+      return {
+        success: false,
+        action: 'reply_all',
+        subject: emailSubject || undefined,
+        targetMailPreview: selectedMailPreview || undefined,
+        preview: body.length > 200 ? body.substring(0, 200) + '...' : body,
+        persistedBodyVerified: true,
+        replyAllRecipientsVerified: false,
+        ...(persistedRecipients ? { recipients: persistedRecipients } : {}),
+        folder: 'Entwürfe (Drafts)',
+        message: `WARNUNG: Antwort-Entwurf gespeichert, Empfänger aber nicht verifiziert (Quellrollen vollständig: ${Boolean(expectedReplyAll)}, To-Erhalt: ${replyAllRecipientState.toVerified}, Cc-Erhalt: ${replyAllRecipientState.ccVerified}, eigene Mailbox enthalten: ${replyAllRecipientState.selfPresent}). Der Draft bleibt zur manuellen Prüfung in Entwürfe.`
       };
     }
 
@@ -10242,6 +10755,7 @@ export class OwaClient {
       ...(ccMergeResult ? { ccMergedIntoCompose: ccMergeResult.mergedIntoCompose } : {}),
       ...ccMeta,
       persistedBodyVerified: true,
+      ...(replyAllRecipientState ? { replyAllRecipientsVerified: replyAllRecipientState.verified } : {}),
       folder: 'Entwürfe (Drafts)',
       message:
         `Antwort-Entwurf (${isReplyAll ? 'Allen antworten' : 'Antworten'}) erstellt, in ` +
@@ -10334,14 +10848,8 @@ export class OwaClient {
   // dann nicht fälschlich gemeldet, wenn die Adresse nur schwach gelabelt ist).
   async _extractRecipientsFromCompose(page) {
     try {
-      return await page.evaluate(() => {
-        const out = { to: [], cc: [] };
-        const push = (well, label) => {
-          if (!label) return;
-          if (well === 'cc') out.cc.push(label);
-          else if (well === 'to') out.to.push(label);
-          else { out.to.push(label); out.cc.push(label); }
-        };
+      const entries = await page.evaluate(() => {
+        const out = [];
         const wellOf = (el) => {
           let cur = el;
           for (let i = 0; i < 8 && cur; i++) {
@@ -10352,28 +10860,65 @@ export class OwaClient {
             if (cur.classList && cur.classList.contains('qcY7b')) return 'cc';
             cur = cur.parentElement;
           }
-          return null;
+          return 'unknown';
         };
         // Chips: title/aria-label enthält eine E-Mail-Adresse ODER Name aus M365 Directory
         for (const chip of document.querySelectorAll('[title*="@"], [aria-label*="@"], [class*="_EType_RECIPIENT_ENTITY"], [class*="validPill"]')) {
           if (chip.closest && chip.closest('[data-convid]')) continue;
           let label = (chip.getAttribute('title') || chip.getAttribute('aria-label') || chip.innerText || '').trim();
           label = label.replace(/^(offline|abwesend|beschäftigt|away|available|busy|out-of-office)\s*/i, '');
-          push(wellOf(chip), label);
+          out.push({ well: wellOf(chip), label });
         }
         // Frisch getippte, noch nicht als Chip gerenderte Werte in Eingabefeldern
         for (const inp of document.querySelectorAll('input[aria-label]')) {
           const al = (inp.getAttribute('aria-label') || '').trim();
           const val = (inp.value || '').trim();
           if (!val) continue;
-          if (/^(an|to)\b/i.test(al)) push('to', val);
-          else if (/^(cc|kopie)/i.test(al)) push('cc', val);
+          if (/^(an|to)\b/i.test(al)) out.push({ well: 'to', label: val });
+          else if (/^(cc|kopie)/i.test(al)) out.push({ well: 'cc', label: val });
         }
         return out;
       });
+      const own = await this._extractOwnMailboxAddress(page).catch(() => null);
+      return extractRecipientWells(entries, own ? [own] : []);
     } catch (e) {
       return { to: [], cc: [] };
     }
+  }
+
+  async _extractOwnMailboxAddress(page) {
+    return page.evaluate(() => {
+      const account = document.querySelector('[data-tid="account"] button, [data-tid="accountName"], [data-account-name]');
+      const text = account
+        ? [account.getAttribute('aria-label'), account.getAttribute('title'), account.getAttribute('data-account-name'), account.innerText].filter(Boolean).join(' ')
+        : '';
+      return text.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/)?.[0] || null;
+    });
+  }
+
+  async _extractSourceRecipients(page) {
+    return page.evaluate(() => {
+      const pane = document.querySelector('div[role="main"], div[aria-label="Lesebereich"], div[aria-label="Reading Pane"], div.ItemPartView');
+      if (!pane) return null;
+      const source = { from: [], to: [], cc: [], rolesSeen: { from: false, to: false, cc: false } };
+      const selectors = '[title*="@"], [aria-label*="@"], [class*="_EType_RECIPIENT_ENTITY"], [class*="validPill"]';
+      for (const chip of pane.querySelectorAll(selectors)) {
+        const label = (chip.getAttribute('title') || chip.getAttribute('aria-label') || chip.innerText || '').trim();
+        let cur = chip;
+        let well = 'unknown';
+        for (let i = 0; i < 8 && cur && cur !== pane; i++, cur = cur.parentElement) {
+          const aria = (cur.getAttribute?.('aria-label') || '').trim();
+          const id = (cur.getAttribute?.('id') || '').trim();
+          if (id === 'recipient-well-label-to' || /^(to|an)\b/i.test(aria)) { well = 'to'; break; }
+          if (id === 'recipient-well-label-cc' || /^(cc|kopie)\b/i.test(aria)) { well = 'cc'; break; }
+          if (/^(from|von)\b/i.test(aria)) { well = 'from'; break; }
+        }
+        if (well === 'unknown') continue;
+        source.rolesSeen[well] = true;
+        source[well].push(label);
+      }
+      return source;
+    });
   }
 
   // P4: Persistierte Empfänger des obersten [Draft]-Entwurfs lesen (Entwurf
@@ -10552,4 +11097,3 @@ export class OwaClient {
 }
 
 export const owaClient = new OwaClient();
-

@@ -259,6 +259,14 @@ describe('READ-ONLY Kalender-Lese-Tool: OwaClient.listCalendarEvents', () => {
     assert.match(res.note || '', /keine im angefragten Zeitraum/, 'ehrlicher Hinweis');
   });
 
+  test('sichtbares leeres Ziel-Wochenraster bleibt rangeVerified=false', async () => {
+    const cal = buildCalendar({ displayedMonday: '2026-09-28', events: [] });
+    const res = await run(cal, '2026-09-28', '2026-10-04');
+    assert.equal(res.count, 0);
+    assert.equal(res.rangeVerified, false);
+    assert.match(res.note, /Keine Event-Knoten/);
+  });
+
   test('fehlende Parameter werfen einen Fehler', async () => {
     activeCalendar = buildCalendar({ displayedMonday: '2026-09-28' });
     const client = new OwaClient();

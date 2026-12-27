@@ -15,7 +15,10 @@ import {
   expandMonthOverflowMarkers,
   collectMonthLabelsSettled,
   dedupeEventSlots,
-  buildEventListFromLabels
+  buildEventListFromLabels,
+  hasMonthExtractionMismatch,
+  normalizeMonthLabel,
+  shouldFallbackToMonth
 } from '../src/owa.js';
 import { browserManager } from '../src/browser.js';
 
@@ -252,13 +255,26 @@ describe('Monatsansicht: reine Funktionen', () => {
     const de = parseMonthHeaderText('Dezember 2026, select to change the month');
     assert.equal(de.month, 12);
     assert.equal(de.year, 2026);
+    assert.deepEqual(((parsed) => ({ year: parsed.year, month: parsed.month }))(parseMonthHeaderText('2026 December, Jump to a specific date or date range.')), { year: 2026, month: 12 });
+    assert.equal(normalizeMonthLabel('2026 December, Jump to a specific date or date range.'), 'December 2026, Jump to a specific date or date range.');
+    assert.equal(normalizeMonthLabel('January 2027, select to change the month'), 'January 2027, select to change the month');
+    assert.deepEqual(((parsed) => ({ year: parsed.year, month: parsed.month }))(parseMonthHeaderText('2027 January, select to change the month')), { year: 2027, month: 1 });
     // Nav-Labels nennen ein ZIEL, nicht die angezeigte Ansicht.
     assert.equal(parseMonthHeaderText('Go to next month January 2027'), null);
+    assert.equal(parseMonthHeaderText('25, January, 2027'), null, 'konkretes Picker-Datum darf nicht als Januar-Header gelten');
     assert.equal(parseMonthHeaderText('Go to previous month November 2026'), null);
     assert.equal(parseMonthHeaderText('Go to today December 13, 2026'), null);
     assert.equal(parseMonthHeaderText('December 2026, Selected date December 13, 2026, Today\'s date December 13, 2026'), null);
     assert.equal(parseMonthHeaderText('irgendein Text ohne Monat'), null);
     assert.equal(parseMonthHeaderText(null), null);
+  });
+
+  test('Monatsheader-Deeplink-Route: header muss dem angefragten Monat entsprechen, nicht einem truthy Falschtreffer', () => {
+    const requested = { year: 2027, month: 1 };
+    const stale = parseMonthHeaderText('December 2026, Jump to a specific date or date range.');
+    assert.notDeepEqual({ year: stale.year, month: stale.month }, requested);
+    assert.equal(parseMonthHeaderText('Januar 2027, Zum Ändern des Monats auswählen').month, 1);
+    assert.equal(parseMonthHeaderText('01/2027'), null, 'ambiges MM/YYYY wird nicht als US/DE-Format geraten');
   });
 
   test('monthSpan/monthIndex/monthDelta: Monats-Arithmetik inkl. Jahreswechsel', () => {
@@ -320,6 +336,12 @@ describe('Monatsansicht: reine Funktionen', () => {
     assert.deepEqual(hole.uncoveredRanges, [{ from: '2026-12-01', to: '2026-12-31' }]);
   });
 
+  test('Event-Knoten ohne extrahierte Labels verhindern eine verifizierte Leer-Ausbeute', () => {
+    assert.equal(hasMonthExtractionMismatch([{ eventNodesFound: 16, eventLabels: 0 }]), true);
+    assert.equal(hasMonthExtractionMismatch([{ eventNodesFound: 16, eventLabels: 16 }]), false);
+    assert.equal(hasMonthExtractionMismatch([{ eventNodesFound: 0, eventLabels: 0 }]), false);
+  });
+
   test('missingMonths: benennt die fehlenden Monate', () => {
     assert.deepEqual(missingMonths({
       startDate: '2026-11-15', endDate: '2027-02-02',
@@ -340,6 +362,12 @@ describe('Monatsansicht: reine Funktionen', () => {
     assert.equal(resolveCalendarViewPlan({ start: '2026-12-07', end: '2026-12-13', view: 'month' }).view, 'month');
     assert.throws(() => resolveCalendarViewPlan({ start: '2026-12-07', end: '2026-12-13', view: 'quarter' }), /view/i);
     assert.match(buildCalendarMonthUrl('d-velop.de'), /\/calendar\/view\/month\?realm=d-velop\.de/);
+  });
+
+  test('Wochenlesung kann bei unverifizierter Woche auf verifizierten Monats-Fallback gehen', () => {
+    assert.equal(shouldFallbackToMonth({ view: 'week', error: 'Kalender-Wochenansicht zeigt nicht die angefragte Woche' }), true);
+    assert.equal(shouldFallbackToMonth({ view: 'auto', error: 'Kalender-Wochenansicht zeigt nicht die angefragte Woche' }), true);
+    assert.equal(shouldFallbackToMonth({ view: 'month', error: 'Kalender-Wochenansicht zeigt nicht die angefragte Woche' }), false);
   });
 
   test('dedupeEventSlots: parallele Termine mit gleichem Zeitfenster bleiben erhalten', () => {
@@ -592,6 +620,11 @@ describe('Monatsansicht: OwaClient.listCalendarEvents({view:"month"})', () => {
     assert.equal(res.count, 0, 'ohne verifizierten Monat keine Termine (keine Phantom-Daten)');
     assert.match(res.note, /NICHT vollständig abgedeckt/);
     assert.match(res.note, /month-header-unreadable/);
+  });
+
+  test('sichtbare Monatsraster-Knoten bei 0 extrahierten Terminen heben rangeVerified nicht an', async () => {
+    assert.equal(hasMonthExtractionMismatch([{ eventNodesFound: 1, eventLabels: 0 }]), true);
+    assert.equal(hasMonthExtractionMismatch([{ eventNodesFound: 1, eventLabels: 1 }]), false);
   });
 
   test('Zielmonat nicht erreichbar (keine Nav-Buttons): Lücke wird benannt', async () => {
