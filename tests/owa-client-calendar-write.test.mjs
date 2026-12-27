@@ -633,3 +633,59 @@ describe('updateCalendarEvent', () => {
     assert.ok(page.pressedKeys.includes('Control+s'));
   });
 });
+
+// ===========================================================================
+// BATCH 7b: getCalendarEvent — Read-Wrapper um openCalendarEventByQuery.
+// openCalendarEventByQuery hat ein eigenes describe (Validierung/Click/
+// Detail-Text); hier wird der WRAPPER-Vertrag geprueft: Validierung,
+// Delegate-Delegation, Ergebnis-Assembly, Fehlerdurchreichen.
+// ===========================================================================
+describe('getCalendarEvent (Batch 7b)', () => {
+  test('query fehlt/leer/falscher Typ -> Throw, Delegate wird nicht gerufen', async () => {
+    const client = new OwaClient('test-realm.invalid');
+    let openCalls = 0;
+    client.openCalendarEventByQuery = async () => { openCalls++; };
+    await assert.rejects(() => client.getCalendarEvent({}), /query.*erforderlich/i);
+    await assert.rejects(() => client.getCalendarEvent({ query: '   ' }), /erforderlich/i);
+    await assert.rejects(() => client.getCalendarEvent({ query: 42 }), /erforderlich/i);
+    assert.equal(openCalls, 0, 'Validierung greift VOR der Delegation');
+  });
+
+  test('Erfolg: Delegate-Ergebnis wird assemblyt (status/query/date/titleMatched/detailText/note)', async () => {
+    const page = makePage();
+    const client = new OwaClient('test-realm.invalid');
+    const calls = [];
+    client.openCalendarEventByQuery = async (q, opts) => {
+      calls.push({ q, date: opts && opts.date });
+      return { page, titleMatched: q, detailText: 'Ort: Raum 5, 14:00' };
+    };
+    const res = await client.getCalendarEvent({ query: 'Projekt-Termin', date: '2026-09-30' });
+    assert.equal(res.status, 'ok');
+    assert.equal(res.calendar, 'Firmenkalender (Outlook Web)');
+    assert.equal(res.query, 'Projekt-Termin');
+    assert.equal(res.date, '2026-09-30');
+    assert.equal(res.titleMatched, 'Projekt-Termin');
+    assert.equal(res.detailText, 'Ort: Raum 5, 14:00');
+    assert.match(res.note, /READ-ONLY/);
+    assert.deepEqual(calls, [{ q: 'Projekt-Termin', date: '2026-09-30' }]);
+  });
+
+  test('date weglassen -> date:null im Ergebnis, Delegate bekommt date:null', async () => {
+    const page = makePage();
+    const client = new OwaClient('test-realm.invalid');
+    client.openCalendarEventByQuery = async (q, opts) => ({
+      page, titleMatched: q, detailText: opts.date === null ? 'ok-null' : 'FALSCHES date'
+    });
+    const res = await client.getCalendarEvent({ query: 'Standup' });
+    assert.equal(res.date, null);
+    assert.equal(res.detailText, 'ok-null');
+  });
+
+  test('Delegate-Fehler (Event nicht gefunden) wird durchgereicht', async () => {
+    const client = new OwaClient('test-realm.invalid');
+    client.openCalendarEventByQuery = async () => {
+      throw new Error('Kein Kalender-Event für Suchbegriff "X" gefunden');
+    };
+    await assert.rejects(() => client.getCalendarEvent({ query: 'X' }), /Kein Kalender-Event/);
+  });
+});

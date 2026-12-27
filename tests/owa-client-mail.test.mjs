@@ -521,6 +521,36 @@ describe('OwaClient search, list, folder, bulk, readEmailByConvId', () => {
     });
   });
 
+  test('enumerateSent: Zeile nach dateTo -> continue; Viewport-Step + Stall-Break (Batch 7b)', async () => {
+    // x1 liegt NACH dateTo (15.11. vs. 31.10.) -> inWindow false, aber
+    // cmp(stopBefore) >= 0 -> continue (NICHT stopEarly). x2 hat eine
+    // FREMDE Domain -> evidenceMatchesExpected false -> uebersprungen.
+    // Beide Zeilen kommen nie in seen -> Stall zaehlt bis 15 -> Break.
+    // Jeder Durchlauf fährt den Viewport-Step (scrollTop waechst).
+    const client = new OwaClient('d-velop.de');
+    const rows = [
+      { getAttribute: async () => 'x1', innerText: async () => 'alice@firma.de\nSpaet\n15.11.2026' },
+      { getAttribute: async () => 'x2', innerText: async () => 'bob@anderswo.de\nDrin\n15.10.2026' }
+    ];
+    const scrollDom = makeEl({ attrs: { 'aria-label': 'Message list' }, scrollHeight: 800, clientHeight: 200, overflowY: 'auto' });
+    const page = makeBasePage({ $$: async () => rows });
+    client.getPage = async () => page;
+    client.navigateFolder = async () => ({ folder: 'sentitems' });
+
+    await withFakeDom(scrollDom, async () => {
+      const res = await client.enumerateSent({
+        to: 'alice@firma.de',
+        dateFrom: '2026-10-01',
+        dateTo: '2026-10-31',
+        maxScrolls: 20
+      });
+      assert.equal(res.folder, 'sentitems');
+      assert.equal(res.count, 0, 'keine Zeile passt zum Filter');
+      assert.deepEqual(res.results, []);
+      assert.ok(scrollDom.scrollTop > 0, 'der Viewport-Step wurde wirklich gefahren (scrollTop waechst)');
+    });
+  });
+
   test('searchWithFallback handles primary hit, sentitems fallback hit, sentitems empty, and plain NOT FOUND', async () => {
     const client = new OwaClient('d-velop.de');
 
@@ -713,6 +743,109 @@ describe('OwaClient _renderReadingPane', () => {
       assert.match(older.contentMarkdown, /Alte Nachricht/);
     });
   });
+
+  // =====================================================================
+  // BATCH 7b — Lesebereich-Fehlerpfade + Draft-Karten im Konversations-Stapel
+  // (Luecken: Throw bei fehlendem Pane, Edit-Button-Klick im meta.draft-Pfad,
+  //  draft-compose-readonly + draft-card-Fallback fuer Draft-Karten)
+  // =====================================================================
+
+  test('Lesebereich fehlt -> ehrlicher Throw (kein stilles Leeres)', async () => {
+    const client = new OwaClient('d-velop.de');
+    const page = makeBasePage({ waitForSelector: async () => null });
+    await assert.rejects(
+      () => client._renderReadingPane(page),
+      /Lesebereich nach Klick auf E-Mail nicht geladen/
+    );
+  });
+
+  test('Draft-Pane: "Entwurf bearbeiten"-Button wird geklickt, dann Editor gelesen', async () => {
+    const client = new OwaClient('d-velop.de');
+    const paneDom = makeEl({
+      attrs: { role: 'main' },
+      innerText: '[Draft] Entwurf',
+      children: [
+        makeEl({ attrs: { 'aria-label': 'To', title: 'alice@example.com' }, innerText: 'alice@example.com' }),
+        makeEl({ attrs: { contenteditable: 'true', 'aria-label': 'Message body' }, innerText: 'Mein Entwurfstext' })
+      ]
+    });
+    let editClicked = false;
+    const readingPaneHandle = {
+      $eval: async () => 'Draft Subject',
+      $$eval: async () => [],
+      innerHTML: async () => '<p>Mein Entwurfstext</p>'
+    };
+    const editorHandle = { innerText: async () => 'Mein Entwurfstext' };
+    const page = makeBasePage({
+      waitForSelector: async (sel) => (sel.includes('Message body') ? editorHandle : readingPaneHandle),
+      $: async (sel) => (sel.includes('Entwurf bearbeiten') ? { click: async () => { editClicked = true; } } : null)
+    });
+
+    await withFakeDom(paneDom, async () => {
+      const res = await client._renderReadingPane(page);
+      assert.equal(editClicked, true, 'der Edit-Button wurde wirklich geklickt');
+      assert.equal(res.draft, true);
+      assert.equal(res.renderStrategy, 'draft-compose-readonly');
+      assert.match(res.contentMarkdown, /Mein Entwurfstext/);
+    });
+  });
+
+  test('Konversations-Stapel: Draft-Karte via preferDraft -> Editor-Pfad (draft-compose-readonly)', async () => {
+    const client = new OwaClient('d-velop.de');
+    // Draft-Karte ist NEUER als die Sender-Karte -> order[0] = Draft;
+    // preferDraft waehlt sie; der zweite Read trifft sie ueber den Pfad.
+    const draftCard = makeEl({
+      innerText: 'Gesendet: Mon 19 Oct 2026 15:00\n[Draft] wurde nicht gesendet\nEntwurfstext',
+      innerHTML: '<p>Entwurfstext</p>'
+    });
+    const senderCard = makeEl({
+      innerText: 'Gesendet: Mon 19 Oct 2026 09:00\nNormale Nachricht',
+      innerHTML: '<p>Normale Nachricht</p>'
+    });
+    const stack = makeEl({ children: [draftCard, senderCard] });
+    const paneDom = makeEl({ attrs: { role: 'main' }, children: [stack] });
+    let editClicked = false;
+    const readingPaneHandle = { $eval: async () => 'Thread', $$eval: async () => [], innerHTML: async () => '<p>x</p>' };
+    const editorHandle = { innerText: async () => 'Entwurfstext im Editor' };
+    const page = makeBasePage({
+      waitForSelector: async (sel) => (sel.includes('Message body') ? editorHandle : readingPaneHandle),
+      $: async (sel) => (sel.includes('Entwurf bearbeiten') ? { click: async () => { editClicked = true; } } : null)
+    });
+
+    await withFakeDom(paneDom, async () => {
+      const res = await client._renderReadingPane(page, { preferDraft: true });
+      assert.equal(editClicked, true, 'Edit-Button der Draft-Karte wurde geklickt');
+      assert.equal(res.draft, true);
+      assert.equal(res.renderStrategy, 'draft-compose-readonly');
+      assert.match(res.draftBody, /Entwurfstext im Editor/);
+      assert.equal(res.conversation, undefined, 'Draft-Pfad returnt VOR der Konversations-Assembly');
+    });
+  });
+
+  test('Konversations-Stapel: Draft-Karte ohne Editor -> draft-card-Fallback', async () => {
+    const client = new OwaClient('d-velop.de');
+    const draftCard = makeEl({
+      innerText: 'Gesendet: Mon 19 Oct 2026 15:00\n[Draft] wurde nicht gesendet\nEntwurfstext',
+      innerHTML: '<p>Entwurfstext</p>'
+    });
+    const senderCard = makeEl({
+      innerText: 'Gesendet: Mon 19 Oct 2026 09:00\nNormale Nachricht',
+      innerHTML: '<p>Normale Nachricht</p>'
+    });
+    const stack = makeEl({ children: [draftCard, senderCard] });
+    const paneDom = makeEl({ attrs: { role: 'main' }, children: [stack] });
+    const readingPaneHandle = { $eval: async () => 'Thread', $$eval: async () => [], innerHTML: async () => '<p>x</p>' };
+    // KEIN Edit-Button ($ default null) -> Fallback auf extractDraftFieldsFromText
+    const page = makeBasePage({ waitForSelector: async () => readingPaneHandle });
+
+    await withFakeDom(paneDom, async () => {
+      const res = await client._renderReadingPane(page, { preferDraft: true });
+      assert.equal(res.draft, true);
+      assert.equal(res.renderStrategy, 'draft-card');
+      assert.match(res.draftBody, /Entwurfstext/);
+      assert.match(res.contentMarkdown, /Entwurfstext/);
+    });
+  });
 });
 
 describe('OwaClient attachments, toggleFlag, archiveEmail, discardDraft', () => {
@@ -792,6 +925,69 @@ describe('OwaClient attachments, toggleFlag, archiveEmail, discardDraft', () => 
     const emptyPage = makeBasePage({ waitForSelector: async () => true, $$: async () => [] });
     client.getPage = async () => emptyPage;
     await assert.rejects(() => client._openEmailForAttachments({ index: 0 }), /Keine E-Mails/);
+  });
+
+  // =====================================================================
+  // BATCH 7b — _openEmailForAttachments: folder-Zweig + id-Pfad
+  // (Luecken: navigateFolder-Verdrahtung, id-Zeile finden+klicken,
+  //  id-Timeout mit Scroll-Enumeration)
+  // =====================================================================
+
+  test('_openEmailForAttachments: folder -> navigateFolder wird aufgerufen', async () => {
+    const client = new OwaClient('d-velop.de');
+    const navCalls = [];
+    client.navigateFolder = async (f) => { navCalls.push(f); return { folder: f }; };
+    let clicked = false;
+    const page = makeBasePage({
+      waitForSelector: async () => true,
+      $$: async () => [{ click: async () => { clicked = true; } }]
+    });
+    client.getPage = async () => page;
+
+    const res = await client._openEmailForAttachments({ folder: 'sentitems', index: 0 });
+    assert.deepEqual(navCalls, ['sentitems'], 'der Ordner wurde vor dem Listen-Klick navigiert');
+    assert.equal(clicked, true);
+    assert.strictEqual(res, page);
+  });
+
+  test('_openEmailForAttachments: id-Pfad -> Zeile gefunden und geklickt', async () => {
+    const client = new OwaClient('d-velop.de');
+    let clicked = false;
+    const page = makeBasePage({
+      waitForSelector: async () => true,
+      locator: () => ({
+        first: () => ({
+          count: async () => 1,
+          click: async () => { clicked = true; }
+        })
+      })
+    });
+    client.getPage = async () => page;
+
+    const res = await client._openEmailForAttachments({ id: 'conv-42' });
+    assert.equal(clicked, true, 'die Ziel-Zeile wurde direkt geklickt (kein Scroll-Timeout)');
+    assert.strictEqual(res, page);
+  });
+
+  test('_openEmailForAttachments: id-Pfad Timeout -> Scroll-Enumeration + ehrlicher Throw', async () => {
+    const client = new OwaClient('d-velop.de');
+    let scrollEvaluates = 0;
+    const page = makeBasePage({
+      waitForSelector: async () => true,
+      locator: () => ({ first: () => ({ count: async () => 0, click: async () => {} }) }),
+      evaluate: async (fn, ...args) => { scrollEvaluates++; return fn(...args); }
+    });
+    client.getPage = async () => page;
+
+    // Leerer Fake-DOM: die Scroll-Enumeration laeuft ins Leere, das kurze
+    // timeoutMs verhindert eine echte 60s-Schleife.
+    await withFakeDom(makeEl({}), async () => {
+      await assert.rejects(
+        () => client._openEmailForAttachments({ id: 'ghost', timeoutMs: 30 }),
+        /Timeout.*Scroll-Enumeration/
+      );
+    });
+    assert.ok(scrollEvaluates > 0, 'die Scroll-Enumeration wurde wirklich gefahren');
   });
 
   test('toggleFlag and archiveEmail succeed when found and throw when missing', async () => {
