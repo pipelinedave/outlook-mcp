@@ -208,6 +208,69 @@ describe('OwaClient createDraft: Happy-Pfade & Signatur-Fallback', () => {
     });
   });
 
+  test('verifyPersistedDraftBody: nicht auffindbarer Draft und Fehler bleiben unverified', async () => {
+    await withFakeDom(async () => {
+      const client = new OwaClient('test-realm.invalid');
+      client.navigateFolder = async () => {};
+      client.getPage = async () => ({
+        evaluate: async (fn) => {
+          globalThis.document.querySelectorAll = () => [];
+          return fn();
+        }
+      });
+
+      const missing = await client.verifyPersistedDraftBody('Expected');
+      assert.equal(missing.verified, null);
+      assert.match(missing.detail, /nicht in der Entwurfsliste/);
+
+      client.navigateFolder = async () => { throw new Error('draft navigation failed'); };
+      const failed = await client.verifyPersistedDraftBody('Expected');
+      assert.equal(failed.verified, null);
+      assert.match(failed.detail, /draft navigation failed/);
+    });
+  });
+
+  test('verifyPersistedDraftBody: exakter/fuzzy Text und Empfängeroption werden aus geöffnetem Draft gelesen', async () => {
+    await withFakeDom(async () => {
+      const client = new OwaClient('test-realm.invalid');
+      client.navigateFolder = async () => {};
+      let evalCount = 0;
+      const page = {
+        evaluate: async (fn) => {
+          evalCount++;
+          if (evalCount % 2 === 1) {
+            globalThis.document = {
+              querySelectorAll: () => [{
+                innerText: '[Draft] Subject',
+                getAttribute: () => 'draft-1',
+                click() { this.clicked = true; }
+              }]
+            };
+          } else {
+            globalThis.document = {
+              querySelectorAll: () => [],
+              querySelector: (sel) => sel.includes('contenteditable')
+                ? { innerText: 'Expected text', textContent: 'Expected text' }
+                : null,
+              body: { innerText: '' }
+            };
+          }
+          return fn();
+        }
+      };
+      client.getPage = async () => page;
+      client._extractRecipientsFromCompose = async () => ({ to: ['to@example.de'], cc: [] });
+
+      const exact = await client.verifyPersistedDraftBody('Expected text', { withRecipients: true });
+      assert.equal(exact.verified, true);
+      assert.equal(exact.match, 'exact');
+      assert.deepEqual(exact.recipients.to, ['to@example.de']);
+      const fuzzy = await client.verifyPersistedDraftBody('expected text\nignored line');
+      assert.equal(fuzzy.match, 'fuzzy');
+      assert.equal(fuzzy.verified, true);
+    });
+  });
+
   test('Signatur bereits im Editor -> kein Fallback, sigFallback fehlt im Return', async () => {
     await withFakeDom(async () => {
       const editor = makeEditorEl({

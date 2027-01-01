@@ -586,6 +586,83 @@ describe('OwaClient.getAttendeeAvailability (Fake-Kontext)', () => {
     assert.match(res.error, /HTTP 401.*refresh unavailable/);
     assert.equal(res.diagnostics.tokenSource, 'refresh-failed');
   });
+
+  test('403 retries with refreshed credentials and decodes private/missing schedule fields', async () => {
+    const posts = [];
+    const { page } = fakePageContext({
+      posts,
+      statusFactory: (call) => call === 1
+        ? { status: () => 403, text: async () => '' }
+        : {
+          status: () => 200,
+          text: async () => JSON.stringify([{
+            data: { getSchedule: { schedules: [{
+              email: { address: 'fallback@x.de' },
+              availabilityView: '2',
+              scheduleItems: [{ status: 'Busy', startTime: {}, endTime: {}, isPrivate: true }, {}]
+            }] } }
+          }])
+        }
+    });
+    browserManager.ensureContext = async () => ({ page });
+    const client = clientWithCache();
+    const forces = [];
+    client.captureScheduleToken = async (_page, { force } = {}) => {
+      forces.push(Boolean(force));
+      return { token: TOKEN, userId: 'david.hallmann@d-velop.de', source: force ? 'refresh' : 'boot' };
+    };
+    client._scheduleToken = null;
+
+    const res = await client.getAttendeeAvailability({
+      attendees: ['a@x.de'], start: '2026-10-28T08:00:00', end: '2026-10-28T09:00:00', intervalMinutes: 60
+    });
+
+    assert.equal(res.status, 'ok');
+    assert.deepEqual(forces, [false, true]);
+    assert.equal(posts.length, 2);
+    assert.equal(res.diagnostics.tokenSource, 'refresh');
+    assert.equal(res.attendees[0].email, 'fallback@x.de');
+    assert.equal(res.attendees[0].scheduleItems[0].subject, null);
+    assert.equal(res.attendees[0].scheduleItems[0].start, null);
+    assert.equal(res.attendees[0].scheduleItems[1].status, null);
+    assert.equal(res.attendees[0].scheduleItems[1].isPrivate, false);
+    assert.ok(res.note.includes('Alle Teilnehmer ohne API-Fehler'));
+  });
+
+  test('Gateway 200 with empty body and unexpected schedule fields degrades safely', async () => {
+    const { page } = fakePageContext({
+      statusFactory: () => ({ status: () => 200, text: async () => '' })
+    });
+    browserManager.ensureContext = async () => ({ page });
+    const res = await clientWithCache().getAttendeeAvailability({
+      attendees: ['a@x.de'], start: '2026-10-28T08:00:00', end: '2026-10-28T09:00:00'
+    });
+    assert.equal(res.status, 'error');
+    assert.match(res.error, /nicht verwertbar/);
+  });
+
+  test('empty schedules yield empty availability and safely fall back to cached user identity', async () => {
+    const { page } = fakePageContext({
+      statusFactory: () => ({
+        status: () => 200,
+        text: async () => JSON.stringify([{ data: { getSchedule: { schedules: [] } } }])
+      })
+    });
+    browserManager.ensureContext = async () => ({ page });
+    const client = clientWithCache();
+    client._scheduleTokenExpMs = 0;
+    client.captureScheduleToken = async () => ({ token: TOKEN, source: 'boot' });
+
+    const res = await client.getAttendeeAvailability({
+      attendees: ['a@x.de'], start: '2026-10-28T08:00:00', end: '2026-10-28T09:00:00'
+    });
+
+    assert.equal(res.status, 'ok');
+    assert.deepEqual(res.attendees, []);
+    assert.equal(res.count, 0);
+    assert.equal(res.diagnostics.userId, 'david.hallmann@d-velop.de');
+    assert.ok(res.note.includes('Alle Teilnehmer ohne API-Fehler'));
+  });
 });
 
 // ===========================================================================
