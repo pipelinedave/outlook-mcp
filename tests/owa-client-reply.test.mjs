@@ -777,3 +777,47 @@ describe('replyDraft — Tab-Wartezeit ohne Ergebnis', () => {
     }
   });
 });
+
+describe('replyDraft — persistierter Empfaengerzweig ohne Empfaengerdaten', () => {
+  test('fehlgeschlagener Body-Nachweis ohne persistierte Empfaenger laesst recipients aus', async () => {
+    const f = flowSetup({
+      verifyResults: [{ verified: false, detail: 'Text nicht nachweisbar', text: '', recipients: null, match: 'none', diff: null }]
+    });
+    const res = await f.client.replyDraft({ email_id: 'cid-9', body: BODY });
+    assert.equal(res.success, false);
+    assert.equal(res.persistedBodyVerified, false);
+    assert.equal(Object.hasOwn(res, 'recipients'), false);
+    assert.equal(res.ccPersisted, undefined);
+    assert.match(res.message, /Text nicht nachweisbar/);
+  });
+
+  test('CC-Reparatur kann nach erfolgreichem Klick keine Empfaenger erneut lesen', async () => {
+    const f = flowSetup({
+      verifyResults: [{ verified: true, detail: 'ok', text: BODY, recipients: null, match: 'exact', diff: null }],
+      repairResult: { repaired: true },
+      recheckResult: { found: false, recipients: { to: [], cc: [] } }
+    });
+    const res = await f.client.replyDraft({ email_id: 'cid-9', body: BODY, cc: 'cc@example.de' });
+    assert.equal(res.success, false);
+    assert.equal(res.ccPersisted, false);
+    assert.equal(res.ccRepaired, true);
+    assert.deepEqual(res.recipients, { to: [], cc: [] });
+    assert.equal(f.knobs.readPersistedCalls, 1);
+  });
+
+  test('fehlende Signatur bleibt ehrlich als false nach Re-Poll-Read ohne Text', async () => {
+    const f = flowSetup({
+      realm: 'd-velop.de',
+      verifyResults: [
+        { verified: true, detail: 'ok', text: 'Antwort ohne Signatur', recipients: { to: [], cc: [] }, match: 'exact', diff: null },
+        { verified: true, detail: 'Editor fehlte', text: null, recipients: null, match: 'none', diff: null }
+      ]
+    });
+    const res = await f.client.replyDraft({ email_id: 'cid-9', body: BODY });
+    assert.equal(res.success, false);
+    assert.equal(res.signaturePresent, false);
+    assert.equal(res.signatureRepoll, false);
+    assert.equal(res.persistedBodyVerified, true);
+    assert.match(res.message, /Signatur des Realm 'd-velop\.de'/);
+  });
+});
