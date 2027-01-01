@@ -524,6 +524,68 @@ describe('OwaClient.getAttendeeAvailability (Fake-Kontext)', () => {
     await assert.rejects(() => client.getAttendeeAvailability({ attendees: ['a@x.de'], start: '', end: '2026-10-28' }), /start/);
     await assert.rejects(() => client.getAttendeeAvailability({ attendees: ['a@x.de'], start: '2026-10-28T10:00:00', end: '2026-10-28T09:00:00' }), /nach "start"/);
   });
+
+  test('Date-only window, invalid interval and non-array schedule fields use safe defaults', async () => {
+    const posts = [];
+    const { page } = fakePageContext({
+      posts,
+      statusFactory: () => ({
+        status: () => 200,
+        text: async () => JSON.stringify([{
+          data: { getSchedule: { schedules: [{ scheduleId: 'a@x.de', availabilityView: '', scheduleItems: null }] } }
+        }])
+      })
+    });
+    browserManager.ensureContext = async () => ({ page });
+    const res = await clientWithCache().getAttendeeAvailability({
+      attendees: ['a@x.de'], start: '2026-10-28', end: '2026-10-28', intervalMinutes: 'not-a-number'
+    });
+
+    assert.equal(res.status, 'ok');
+    assert.equal(res.intervalMinutes, 15);
+    assert.equal(res.start, '2026-10-28T00:00:00');
+    assert.equal(res.end, '2026-10-28T23:59:59.999');
+    assert.deepEqual(res.attendees[0].scheduleItems, []);
+    assert.equal(posts[0].opts.data[0].variables.input.availabilityViewInterval, 15);
+  });
+
+  test('Browser-Kontext und Token-Capture-Fehler sind strukturierte Fehler', async () => {
+    const client = clientWithCache();
+    browserManager.ensureContext = async () => { throw new Error('context closed'); };
+    const noContext = await client.getAttendeeAvailability({
+      attendees: ['a@x.de'], start: '2026-10-28T08:00:00', end: '2026-10-28T09:00:00'
+    });
+    assert.equal(noContext.status, 'error');
+    assert.match(noContext.error, /context closed/);
+
+    const { page } = fakePageContext();
+    browserManager.ensureContext = async () => ({ page });
+    client._scheduleToken = null;
+    client.captureScheduleToken = async () => ({ token: null, error: 'capture failed', source: 'boot' });
+    const noToken = await client.getAttendeeAvailability({
+      attendees: ['a@x.de'], start: '2026-10-28T08:00:00', end: '2026-10-28T09:00:00'
+    });
+    assert.equal(noToken.status, 'error');
+    assert.match(noToken.error, /capture failed/);
+  });
+
+  test('401 with failed refresh returns explicit authentication error', async () => {
+    const { page } = fakePageContext({
+      statusFactory: () => ({ status: () => 401, text: async () => '' })
+    });
+    browserManager.ensureContext = async () => ({ page });
+    const client = clientWithCache();
+    client.captureScheduleToken = async (_page, { force } = {}) => force
+      ? { token: null, error: 'refresh unavailable', source: 'refresh-failed' }
+      : { token: TOKEN, userId: 'david.hallmann@d-velop.de', source: 'boot' };
+
+    const res = await client.getAttendeeAvailability({
+      attendees: ['a@x.de'], start: '2026-10-28T08:00:00', end: '2026-10-28T09:00:00'
+    });
+    assert.equal(res.status, 'error');
+    assert.match(res.error, /HTTP 401.*refresh unavailable/);
+    assert.equal(res.diagnostics.tokenSource, 'refresh-failed');
+  });
 });
 
 // ===========================================================================
