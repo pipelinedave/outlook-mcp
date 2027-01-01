@@ -702,3 +702,27 @@ describe('replyDraft — persistierter Nachweis + Signatur + Reply-All', () => {
     assert.equal(res.folder, 'Entwürfe (Drafts)');
   });
 });
+// ===========================================================================
+// Branch-Luecke (Coverage 2027-01-01): Reply-Klick ohne neuen Tab UND ohne
+// Inline-Editor -> die Warteschleife (5 s Budget) endet ohne Tab-Wechsel.
+// Zeit wird per Date.now-Warp beschleunigt (kein echtes 5-s-Warten).
+// ===========================================================================
+describe('replyDraft — Tab-Wartezeit ohne Ergebnis', () => {
+  test('kein neuer Tab und kein Inline-Editor -> Hauptpage bleibt aktiv (Budget abgelaufen)', async () => {
+    const f = flowSetup();
+    const pagesArr = [f.page];
+    // Kein neuer Tab, kein Inline-Editor. Jeder Date.now-Aufruf schiebt die Uhr
+    // um 2 s vor, damit die 5-s-Schleife nach wenigen Runden endet.
+    const realNow = Date.now;
+    let calls = 0;
+    Date.now = () => { calls++; return realNow() + calls * 2000; };
+    browserManager.getContext = () => ({ pages: () => pagesArr.slice() });
+    try {
+      const res = await f.client.replyDraft({ email_id: 'cid-9', body: BODY });
+      assert.equal(f.client.getLastPage(), f.page, 'ohne Tab-Wechsel bleibt die Hauptpage');
+      assert.equal(res.success, true);
+    } finally {
+      Date.now = realNow;
+    }
+  });
+});
