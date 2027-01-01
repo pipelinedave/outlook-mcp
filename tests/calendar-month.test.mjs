@@ -242,6 +242,8 @@ const buildWeekCalendar = ({ displayedMonday, events = [] }) => {
   return { page, state, doc };
 };
 
+export { buildMonthCalendar };
+
 const realEnsure = browserManager.ensureContext.bind(browserManager);
 let activePage = null;
 const prevDoc = globalThis.document;
