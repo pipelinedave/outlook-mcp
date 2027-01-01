@@ -3,6 +3,28 @@ import assert from 'node:assert/strict';
 import { resolveFolder, buildComposeUrl, buildCalendarComposeUrl, buildCalendarWeekUrl, normalizeCalendarDate, FOLDER_MAP, parseWeekHeaderText, parseEventLabel, classifyEventStatus, parseMailRowTimestamp, parseNumericDayHeaderText, resolveRenderedWeekFromCandidates, isWorkLocationPseudoSlot, dedupeBusySlots, partitionSlotsByRange, formatCalendarDiagnostics, FREEBUSY_TOTAL_BUDGET_MS, FREEBUSY_MAX_BUTTON_CLICKS, FREEBUSY_CLICK_RENDER_WAIT_MS, FREEBUSY_MIN_REMAINING_FOR_ESCALATION_MS, phaseBudgetMs, affordableClicks, weekButtonCandidates, evaluateClickVerification, shouldTryNextCandidate, classifyButtonFailure, assembleFreeBusyDiagnostics, slotExtractionWarning, collectCalendarEventLabels, isCalendarEventLabel, filterCalendarHeaderCandidates, isVisibleCalendarElement, parseWeekNumberFromNav, parseNavWeekRange, isoWeekMonday, resolveWeekFromNavButtons, MAILBOX_VERIFICATION_SOURCES, resolveMailboxVerification, isEventGridLabel, EVENT_LABEL_PATTERNS, eventWaitBudgetMs, pollUntilEventGrid, FREEBUSY_EVENT_WAIT_MAX_MS, FREEBUSY_EVENT_WAIT_RESERVE_MS, FREEBUSY_EVENT_WAIT_POLL_MS, EVENT_WAIT_OUTCOMES, canClickSameDirection, weekProbeSkipEntry, eventWaitWarning, CALENDAR_EVENT_SOURCES, eventSourcePlan, normalizeClockTime, mapXToDayColumn, mapYToClockTime, estimateHourPx, buildGeometryEventLabel, deriveEventLabelFromNode, resolveDataQuality, DATA_QUALITY_VALUES, resolveEventWaitOutcome, verifyBodyInserted, isWritableEditor, resolveBodyInserted, isHistoryPreserved, isRealComposeEditor, classifyBodyMatch, buildBodySollIstDiff, normalizeBodyForCompare, evidenceMatchesExpected, parseFlexibleDateInput, resolveReplyTargetAssertion, recipientListContains, extractEmailLike, selectNewestReplyRowCandidate, evaluateDraftCcState, evaluateReplyAllRecipientState, extractRecipientWells, buildReplyAllRecipientExpectation } from '../src/owa.js';
 import { config } from '../src/config.js';
 import { owaClient } from '../src/owa.js';
+import { resolveCalendarViewPlan, shouldFallbackToMonth } from '../src/owa.js';
+
+describe('resolveCalendarViewPlan', () => {
+  test('validates view names and chooses based on normalized date span', () => {
+    assert.throws(() => resolveCalendarViewPlan({ start: '2027-01-04', end: '2027-01-05', view: 'day' }), /view.*auto.*week.*month/i);
+    assert.deepEqual(resolveCalendarViewPlan({ start: '2027-01-04', end: '2027-01-10' }), {
+      view: 'week', reason: 'single-week', startDate: '2027-01-04', endDate: '2027-01-10', sameWeek: true, months: [{ year: 2027, month: 1 }]
+    });
+    assert.equal(resolveCalendarViewPlan({ start: '2027-01-04', end: '2027-01-10', view: 'MONTH' }).reason, 'explicit');
+    assert.equal(resolveCalendarViewPlan({ start: 'invalid', end: '2027-01-10' }).reason, 'invalid-range-defer-to-week');
+    assert.equal(resolveCalendarViewPlan({ start: '2027-01-04', end: '2027-01-10', view: 'week' }).view, 'week');
+    assert.equal(resolveCalendarViewPlan({ start: '2027-01-04', end: '2027-01-11' }).reason, 'multi-week');
+  });
+
+  test('week fallback requires auto/week and a recognized mismatch', () => {
+    assert.equal(shouldFallbackToMonth({ error: 'Week shows not the requested week' }), true);
+    assert.equal(shouldFallbackToMonth({ view: 'week', error: 'Ansicht zeigt nicht die angefragte Woche' }), true);
+    assert.equal(shouldFallbackToMonth({ view: 'month', error: 'shows not the requested week' }), false);
+    assert.equal(shouldFallbackToMonth({ view: 'auto', error: 'navigation failed' }), false);
+    assert.equal(shouldFallbackToMonth({ view: ' WEEK ', error: 'shows not the requested week' }), false);
+  });
+});
 
 describe('resolveFolder - Outlook Web Ordner-Mapping', () => {
   test('Standardordner Deutsch & Englisch auflösen', () => {
