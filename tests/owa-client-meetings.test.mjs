@@ -452,6 +452,37 @@ describe('declineMeeting: Absagen-Kaskade', () => {
     });
   });
 
+  test('Dropdown filtert Reply/Forward und Accept-Menueintraege vor Decline', async () => {
+    await withFakeDom({ querySelectorAllResult: [] }, async () => {
+      const buttons = [
+        makeHandle({ text: 'Allen antworten' }),
+        makeHandle({ text: 'Weiterleiten' }),
+        makeHandle({ text: 'Jetzt antworten' })
+      ];
+      const items = [
+        makeHandle({ text: 'Annehmen' }),
+        makeHandle({ text: 'Unter Vorbehalt' }),
+        makeHandle({ text: 'Absagen' })
+      ];
+      const page = makePage({
+        $: async () => null,
+        $$: async (sel) => {
+          if (isButtonScanSel(sel)) return buttons;
+          if (isMenuItemSel(sel)) return items;
+          return [];
+        }
+      });
+      const client = new OwaClient('test-realm.invalid');
+      stubLocate(client, page, makeHandle({ text: 'You declined' }));
+
+      const result = await client.declineMeeting({ query: 'Q' });
+
+      assert.equal(result.declined, true);
+      assert.deepEqual(buttons.map((button) => button._clicks), [0, 0, 1]);
+      assert.deepEqual(items.map((item) => item._clicks), [0, 0, 1]);
+    });
+  });
+
   test('Kommentar ohne Compose-Editor -> Throw (kein stillerverlust)', async () => {
     await withFakeDom({ querySelectorAllResult: [] }, async () => {
       const declineBtn = makeHandle({ attrs: { 'aria-label': 'Absagen' } });
