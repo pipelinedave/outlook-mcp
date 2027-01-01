@@ -154,6 +154,18 @@ describe('OwaClient createDraft: Validierung & Editor-Erkennung', () => {
       assert.equal(page.pressedKeys.length, 0);
     });
   });
+
+  test('Caret kann nicht gesetzt werden -> Abbruch ohne Insertion oder Speichern', async () => {
+    await withFakeDom(async () => {
+      globalThis.document.createRange = () => { throw new Error('Range nicht verfügbar'); };
+      const editor = makeEditorEl({ attrs: REAL_EDITOR_ATTRS, innerHTML: SIG_HTML, innerText: 'SIG' });
+      const page = makePage({ waitForSelector: async () => editor });
+      const client = makeClient(page);
+      await assert.rejects(() => client.createDraft({ body: 'Hallo' }), /Cursor konnte.*nicht gesetzt/);
+      assert.deepEqual(page.insertedTexts, []);
+      assert.ok(!page.pressedKeys.includes('Control+s'));
+    });
+  });
 });
 
 describe('OwaClient createDraft: Happy-Pfade & Signatur-Fallback', () => {
@@ -362,6 +374,22 @@ describe('OwaClient createDraft: CC-Befuellung & persistierter Nachweis', () => 
     });
   });
 
+  test('persistierter Text explizit falsch -> success:false, nicht unverified', async () => {
+    await withFakeDom(async () => {
+      const editor = makeEditorEl({ attrs: REAL_EDITOR_ATTRS, innerHTML: SIG_HTML, innerText: 'SIG' });
+      const page = makePage({ waitForSelector: async () => editor });
+      const client = makeClient(page);
+      client._injectBodyText = async () => ({ method: 'cdp-insertText', editorText: 'Hallo\n\nSIG', match: 'exact' });
+      client.verifyPersistedDraftBody = async () => ({ verified: false, detail: 'Text weicht ab.', diff: { expected: 'Hallo' } });
+
+      const result = await client.createDraft({ body: 'Hallo' });
+
+      assert.equal(result.success, false);
+      assert.equal(result.persistedBodyVerified, false);
+      assert.match(result.message, /Text weicht ab/);
+    });
+  });
+
   test('leeres to und subject werden defensiv als leere Strings behandelt', async () => {
     await withFakeDom(async () => {
       const editor = makeEditorEl({ attrs: REAL_EDITOR_ATTRS, innerHTML: SIG_HTML, innerText: 'SIG' });
@@ -391,6 +419,27 @@ describe('OwaClient createDraft: CC-Befuellung & persistierter Nachweis', () => 
 
       assert.equal(result.success, true);
       assert.equal(result.to, 'a@example.de; b@example.de');
+    });
+  });
+
+  test('CC-Array wird normalisiert und im Erfolgsnachweis verwendet', async () => {
+    await withFakeDom(async () => {
+      const editor = makeEditorEl({ attrs: REAL_EDITOR_ATTRS, innerHTML: SIG_HTML, innerText: 'SIG' });
+      const page = makePage({ waitForSelector: async () => editor });
+      const client = makeClient(page);
+      client._injectBodyText = async () => ({ method: 'cdp-insertText', editorText: 'Hallo\n\nSIG', match: 'exact' });
+      client._populateComposeCc = async (_page, cc) => assert.equal(cc, 'a@example.de; b@example.de');
+      client._extractRecipientsFromCompose = async () => ({ to: [], cc: ['a@example.de', 'b@example.de'] });
+      client.verifyPersistedDraftBody = async () => ({
+        verified: true, match: 'exact', text: 'Hallo',
+        recipients: { to: [], cc: ['a@example.de', 'b@example.de'] }
+      });
+
+      const result = await client.createDraft({ body: 'Hallo', cc: ['a@example.de', 'b@example.de'] });
+
+      assert.equal(result.success, true);
+      assert.equal(result.ccRequested, 'a@example.de; b@example.de');
+      assert.equal(result.ccPersisted, true);
     });
   });
 });
