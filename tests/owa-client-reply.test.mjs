@@ -623,6 +623,41 @@ describe('replyDraft — CC-Merge + persistierter CC-Nachweis', () => {
     assert.equal(f.knobs.readPersistedCalls, 0, 'ohne erfolgreichen Repair kein Re-Read');
     assert.equal(res.folder, 'Entwürfe (Drafts)', 'Draft bleibt zur Sichtung liegen');
   });
+
+  test('CC-Reparatur und Re-Read bestaetigen den persistierten Empfaenger', async () => {
+    const f = flowSetup({
+      composeRecips: { to: [], cc: [] },
+      verifyResults: [{
+        verified: true, detail: 'ok', text: BODY,
+        recipients: { to: [], cc: [] }, match: 'exact', diff: null
+      }],
+      repairResult: { repaired: true },
+      recheckResult: { found: true, recipients: { to: [], cc: ['cc@example.de'] } }
+    });
+    const res = await f.client.replyDraft({ email_id: 'cid-9', body: BODY, cc: 'cc@example.de' });
+
+    assert.equal(res.success, true);
+    assert.equal(res.ccPersisted, true);
+    assert.equal(res.ccRepaired, true);
+    assert.deepEqual(f.knobs.repairCcCalls, ['cc@example.de']);
+    assert.equal(f.knobs.readPersistedCalls, 1);
+  });
+
+  test('CC nur im To-Well wird als falsche Rolle gemeldet, nicht als fehlend', async () => {
+    const f = flowSetup({
+      composeRecips: { to: ['cc@example.de'], cc: [] },
+      verifyResults: [{
+        verified: true, detail: 'ok', text: BODY,
+        recipients: { to: ['cc@example.de'], cc: [] }, match: 'exact', diff: null
+      }]
+    });
+    const res = await f.client.replyDraft({ email_id: 'cid-9', body: BODY, cc: 'cc@example.de' });
+
+    assert.equal(res.success, false);
+    assert.equal(res.ccPersisted, false);
+    assert.equal(res.ccLocation, 'to');
+    assert.equal(f.knobs.repairCcCalls.length, 0);
+  });
 });
 
 // ===========================================================================
@@ -639,6 +674,22 @@ describe('replyDraft — persistierter Nachweis + Signatur + Reply-All', () => {
     assert.match(res.message, /Entwürfe/);
     assert.equal(res.folder, 'Entwürfe (Drafts)');
     assert.equal(f.knobs.verifyCalls, 1, 'Realm ohne Template -> kein Signatur-Re-Poll');
+  });
+
+  test('fuzzy persistierter Body bleibt erfolgreich und liefert Soll/Ist-Diff', async () => {
+    const diff = { expectedLength: 38, actualLength: 39, firstExpectedLine: BODY, firstActualLine: `${BODY}!` };
+    const f = flowSetup({
+      verifyResults: [{
+        verified: true, detail: 'mit Abweichung', text: `${BODY}!`, recipients: { to: [], cc: [] },
+        match: 'fuzzy', diff
+      }]
+    });
+    const res = await f.client.replyDraft({ email_id: 'cid-9', body: BODY });
+
+    assert.equal(res.success, true);
+    assert.equal(res.bodyMatch, 'fuzzy');
+    assert.deepEqual(res.bodySollIst, diff);
+    assert.match(res.message, /mit Abweichungen/);
   });
 
   test('Reply-All: Empfaenger nicht verifiziert -> success:false, Draft bleibt liegen', async () => {
