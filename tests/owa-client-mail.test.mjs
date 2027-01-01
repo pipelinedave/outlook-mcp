@@ -1252,6 +1252,52 @@ describe('OwaClient attachments, toggleFlag, archiveEmail, discardDraft', () => 
     });
   });
 
+  test('saveAttachments: blob-Bild, ungueltige Inline-Quelle und Alt-Dateiname', async () => {
+    const client = new OwaClient('d-velop.de');
+    const blobImage = makeEl({
+      tagName: 'IMG',
+      attrs: { src: 'blob:mail-image', alt: 'inline.jpeg' },
+      rect: { width: 200, height: 100 }
+    });
+    const failedImage = makeEl({
+      tagName: 'IMG', attrs: { src: 'blob:unavailable' }, rect: { width: 200, height: 100 }
+    });
+    const ignoredImage = makeEl({
+      tagName: 'IMG', attrs: { src: 'https://example.test/external.png' }, rect: { width: 200, height: 100 }
+    });
+    const tinyImage = makeEl({
+      tagName: 'IMG', attrs: { src: 'data:image/png;base64,AAAA' }, rect: { width: 20, height: 20 }
+    });
+    const paneDom = makeEl({ attrs: { role: 'main' }, children: [blobImage, failedImage, ignoredImage, tinyImage] });
+    const page = makeBasePage({
+      waitForSelector: async () => true,
+      $$: async () => [{ click: async () => {} }],
+      evaluateHandle: runHandleFn(null, () => ({}))
+    });
+    client.getPage = async () => page;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (src) => {
+      if (src === 'blob:unavailable') throw new Error('blob expired');
+      return {
+        blob: async () => ({ type: 'image/jpeg', arrayBuffer: async () => Uint8Array.from([1, 2, 3]).buffer })
+      };
+    };
+
+    try {
+      await withFakeDom(paneDom, async () => {
+        const res = await client.saveAttachments({ index: 0, destDir: tmpDir });
+        assert.equal(res.savedCount, 1);
+        assert.match(res.saved[0].file, /inline\.jpeg$/);
+        assert.equal(res.failed.length, 1);
+        assert.equal(res.failed[0].name, 'inline-bild-2');
+        assert.match(res.failed[0].error, /blob expired/);
+        assert.equal(fs.readFileSync(res.saved[0].file).toString('hex'), '010203');
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   test('toggleFlag and archiveEmail succeed when found and throw when missing', async () => {
     const client = new OwaClient('d-velop.de');
     let flagClicked = false;
