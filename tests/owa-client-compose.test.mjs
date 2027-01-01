@@ -371,9 +371,26 @@ describe('OwaClient createDraft: CC-Befuellung & persistierter Nachweis', () => 
       client.verifyPersistedDraftBody = async () => ({ verified: true, match: 'exact', text: 'Hallo', recipients: { to: [], cc: [] } });
       const result = await client.createDraft({ body: 'Hallo' });
       assert.equal(result.success, true);
+      assert.equal(result.to, '');
+      assert.equal(result.subject, '');
       const params = new URL(page.gotos[0]).searchParams;
       assert.equal(params.get('to'), '');
       assert.equal(params.get('subject'), '');
+    });
+  });
+
+  test('Empfänger-Array wird als Semikolonliste zurückgegeben', async () => {
+    await withFakeDom(async () => {
+      const editor = makeEditorEl({ attrs: REAL_EDITOR_ATTRS, innerHTML: SIG_HTML, innerText: 'SIG' });
+      const page = makePage({ waitForSelector: async () => editor });
+      const client = makeClient(page);
+      client._injectBodyText = async () => ({ method: 'cdp-insertText', editorText: 'Hallo\n\nSIG', match: 'exact' });
+      client.verifyPersistedDraftBody = async () => ({ verified: true, match: 'exact', text: 'Hallo', recipients: { to: [], cc: [] } });
+
+      const result = await client.createDraft({ to: ['a@example.de', 'b@example.de'], subject: 'S', body: 'Hallo' });
+
+      assert.equal(result.success, true);
+      assert.equal(result.to, 'a@example.de; b@example.de');
     });
   });
 });
