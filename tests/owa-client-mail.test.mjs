@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { OwaClient } from '../src/owa.js';
+import { OwaClient, isOnInbox } from '../src/owa.js';
 import { browserManager } from '../src/browser.js';
 
 // Lightweight fake DOM element for running page.evaluate callbacks offline
@@ -1320,5 +1320,59 @@ describe('OwaClient attachments, toggleFlag, archiveEmail, discardDraft', () => 
     await withFakeDom(dialogDom, async () => {
       await assert.rejects(() => client.discardDraft({ query: 'nonexistent' }), /nicht gefunden/);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// isOnInbox (Fast-Path-Helfer, 2027-01-01 Perf-Goal)
+// Hintergrund: OWA normalisiert /mail/inbox per SPA-Redirect auf /mail/. Ein
+// strikter Substring-Check liesse listRecent bei jedem Aufruf neu navigieren.
+// isOnInbox erkennt beide Inbox-Formen, schliesst aber konkrete Ordnerpfade aus.
+// ---------------------------------------------------------------------------
+describe('isOnInbox (Inbox-Erkennung in normalisierter Form)', () => {
+  test('normalisierte Inbox-URL /mail/ (mit Query) gilt als Inbox', () => {
+    assert.equal(isOnInbox('https://outlook.cloud.microsoft/mail/?realm=d-velop.de'), true);
+    assert.equal(isOnInbox('https://outlook.cloud.microsoft/mail/'), true);
+  });
+
+  test('explizite /mail/inbox-URL (mit/ohne Query) gilt als Inbox', () => {
+    assert.equal(isOnInbox('https://outlook.cloud.microsoft/mail/inbox?realm=d-velop.de'), true);
+    assert.equal(isOnInbox('https://outlook.office.com/mail/inbox'), true);
+    assert.equal(isOnInbox('https://outlook.office.com/mail/inbox/'), true);
+  });
+
+  test('beide Hosts (office + cloud.microsoft) werden erkannt', () => {
+    assert.equal(isOnInbox('https://outlook.office.com/mail/?realm=adesso.de'), true);
+    assert.equal(isOnInbox('https://outlook.cloud.microsoft/mail/inbox'), true);
+  });
+
+  test('Hash-Variante (/mail/#inbox) gilt als Inbox', () => {
+    assert.equal(isOnInbox('https://outlook.cloud.microsoft/mail/#inbox'), true);
+  });
+
+  test('andere Ordner (sentitems/archive/drafts) sind KEINE Inbox', () => {
+    assert.equal(isOnInbox('https://outlook.cloud.microsoft/mail/sentitems?realm=d-velop.de'), false);
+    assert.equal(isOnInbox('https://outlook.office.com/mail/archive'), false);
+    assert.equal(isOnInbox('https://outlook.cloud.microsoft/mail/drafts'), false);
+    assert.equal(isOnInbox('https://outlook.office.com/mail/deleteditems'), false);
+  });
+
+  test('Kalender-/Sonstiges-Views sind KEINE Inbox', () => {
+    assert.equal(isOnInbox('https://outlook.office.com/calendar/view/week'), false);
+    assert.equal(isOnInbox('https://outlook.cloud.microsoft/calendar/view/month'), false);
+    assert.equal(isOnInbox('https://outlook.office.com/mail/') === false, false); // Sanity: /mail/ IST Inbox
+  });
+
+  test('leere / ungueltige URLs sicher (kein Throw)', () => {
+    assert.equal(isOnInbox(''), false);
+    assert.equal(isOnInbox(null), false);
+    assert.equal(isOnInbox(undefined), false);
+    assert.equal(isOnInbox('about:blank'), false);
+  });
+
+  test('Achtung: /mailbox oder /mailing darf nicht als /mail/-Inbox treffen', () => {
+    // Substring-Falle: '/mailbox' enthaelt '/mail' — die Regex verlangt '/mail/' + Inbox-Form.
+    assert.equal(isOnInbox('https://outlook.office.com/mailbox/inbox'), false);
+    assert.equal(isOnInbox('https://outlook.office.com/mailing/list'), false);
   });
 });

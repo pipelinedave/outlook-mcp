@@ -66,6 +66,17 @@ export async function waitForMessageList(page, {
   throw new Error(`Nachrichtenliste nach ${Math.min(timeoutMs, Date.now() - startedAt)}ms nicht geladen${reason}.`);
 }
 
+// Fast-Path-Helfer (2027-01-01, Perf-Goal): OWA normalisiert /mail/inbox per SPA-Redirect
+// auf /mail/ (Live-Befund: goto /mail/inbox?realm=... -> URL landet auf /mail/?realm=...).
+// Ein strikter '/mail/inbox'-Substring-Check matcht die normalisierte URL NIE — listRecent
+// wuerde dann bei JEDEM Aufruf neu navigieren (~1.3s statt ~0.2s). Diese Pruefung erkennt
+// die Inbox in BOTHelden Formen (/mail/ ODER /mail/inbox, mit/ohne Query/Hash), schliesst
+// aber konkrete Ordnerpfade (/mail/sentitems etc.) AUS, damit listRecent nie einen
+// falschen Ordner als Inbox liest.
+export function isOnInbox(url) {
+  return /outlook\.(?:office\.com|cloud\.microsoft)\/mail\/(?:inbox\/?)?(?:[?#]|$)/.test(String(url || ''));
+}
+
 export function extractDraftFieldsFromText(text) {
   const lines = String(text || '').replace(/\r/g, '').split('\n');
   const headers = { to: [], cc: [], from: [], subject: [] };
@@ -8848,14 +8859,22 @@ export class OwaClient {
 
   async listRecent(limit = 10) {
     const page = await this.getPage(true);
-    if (!page.url().includes('outlook.office.com/mail/inbox') && !page.url().includes('outlook.cloud.microsoft/mail/inbox')) {
+    // Fast-Path (2027-01-01): nur navigieren, wenn NICHT bereits (normalisiert) auf der
+    // Inbox. OWA leitet /mail/inbox -> /mail/ um; isOnInbox erkennt beide Formen, damit
+    // ein warmer Daemon nicht bei jedem Call ~1.3s neu navigiert.
+    if (!isOnInbox(page.url())) {
       const url = this.realm
         ? `https://outlook.office.com/mail/inbox?realm=${encodeURIComponent(this.realm)}`
         : 'https://outlook.office.com/mail/inbox';
       await page.goto(url, { waitUntil: 'domcontentloaded' });
     }
 
-    await page.waitForTimeout(3000);
+    // Fast-Path (2027-01-01, Perf-Goal): Warm-Seite (Daemon haelt den Browser) ->
+    // die Rows sind bereits gerendert, waitForSelector returned SOFORT (~50-150ms)
+    // statt eines hartcodierten 3s-Sleeps. Kalt -> wartet auf das Rendering statt
+    // blind zu schlafen. Ein Timeout wird bewusst geschluckt: eine leere Inbox darf
+    // (wie bisher) leer zurueckkommen und wirft nicht.
+    await waitForMessageList(page, { timeoutMs: 10000, retries: 1 }).catch(() => null);
 
     const emails = await page.evaluate((max) => {
       const results = [];
