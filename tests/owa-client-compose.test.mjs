@@ -361,4 +361,19 @@ describe('OwaClient createDraft: CC-Befuellung & persistierter Nachweis', () => 
       assert.match(res.message, /wurde NICHT automatisch gelöscht/);
     });
   });
+
+  test('leeres to und subject werden defensiv als leere Strings behandelt', async () => {
+    await withFakeDom(async () => {
+      const editor = makeEditorEl({ attrs: REAL_EDITOR_ATTRS, innerHTML: SIG_HTML, innerText: 'SIG' });
+      const page = makePage({ waitForSelector: async () => editor });
+      const client = makeClient(page);
+      client._injectBodyText = async () => ({ method: 'cdp-insertText', editorText: 'Hallo\n\nSIG', match: 'exact' });
+      client.verifyPersistedDraftBody = async () => ({ verified: true, match: 'exact', text: 'Hallo', recipients: { to: [], cc: [] } });
+      const result = await client.createDraft({ body: 'Hallo' });
+      assert.equal(result.success, true);
+      const params = new URL(page.gotos[0]).searchParams;
+      assert.equal(params.get('to'), '');
+      assert.equal(params.get('subject'), '');
+    });
+  });
 });
