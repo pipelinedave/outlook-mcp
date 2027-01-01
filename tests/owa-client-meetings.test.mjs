@@ -429,6 +429,29 @@ describe('declineMeeting: Absagen-Kaskade', () => {
     });
   });
 
+  test('Button-Scan waehlt Decline, schliesst Accept-/Tentative-/Cancel-Gruppen aus', async () => {
+    await withFakeDom({ querySelectorAllResult: [] }, async () => {
+      const buttons = [
+        makeHandle({ attrs: { 'aria-label': 'Annehmen / Decline meeting' } }),
+        makeHandle({ attrs: { 'aria-label': 'Decline tentative response' } }),
+        makeHandle({ attrs: { 'aria-label': 'Decline / Cancel meeting' } }),
+        makeHandle({ attrs: { 'aria-label': 'Decline meeting' } })
+      ];
+      const page = makePage({
+        $: async () => null,
+        $$: async (sel) => isButtonScanSel(sel) ? buttons : []
+      });
+      const readingPane = makeHandle({ text: 'You declined' });
+      const client = new OwaClient('test-realm.invalid');
+      stubLocate(client, page, readingPane);
+
+      const result = await client.declineMeeting({ query: 'Q' });
+
+      assert.equal(result.declined, true);
+      assert.deepEqual(buttons.map((button) => button._clicks), [0, 0, 0, 1]);
+    });
+  });
+
   test('Kommentar ohne Compose-Editor -> Throw (kein stillerverlust)', async () => {
     await withFakeDom({ querySelectorAllResult: [] }, async () => {
       const declineBtn = makeHandle({ attrs: { 'aria-label': 'Absagen' } });
