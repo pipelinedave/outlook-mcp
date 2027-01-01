@@ -91,12 +91,14 @@ export function extractDraftFieldsFromText(text) {
 
 // Dateinamen auf sichere, plattformneutrale Form kürzen (keine Pfad-Trenner,
 // keine Steuerzeichen, Längenlimit mit erhaltener Endung).
-function sanitizeFilename(name) {
+export function sanitizeFilename(name) {
   let s = String(name || '').replace(/[\\/:*?"<>|\r\n\t]+/g, '_').replace(/\s+/g, ' ').trim();
   if (!s) s = 'anhang';
   const ext = path.extname(s);
+  // Fix (Regression, 01.01.2027): ohne Extension wurde NICHT gekuerzt
+  // (Zweig `ext ? ... : s` liess s unveraendert -> >120 Zeichen durchgereicht).
   if (s.length > 120) {
-    s = (ext ? s.slice(0, 120 - ext.length) : s).trim() + ext;
+    s = ext ? s.slice(0, 120 - ext.length).trim() + ext : s.slice(0, 120).trim();
   }
   return s;
 }
