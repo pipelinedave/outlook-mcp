@@ -2632,8 +2632,13 @@ export async function readRenderedMonthView(page) {
     const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
     const out = { headers: [], pickers: [], candidates: [], collectError: null };
     try {
-      for (const el of document.querySelectorAll('[aria-label], h1, h2, [role="heading"]')) {
+      // Fix (Regression, 01.01.2027): nackter Text "Oktober 2026" ohne aria-label
+      // und ohne Heading-Rolle wurde nie gescannt -> der Fallback-Zweig
+      // (^\p{L}{3,}\s+\d{4}$) war toter Code. Jetzt auch div/span/p als Kandidaten.
+      for (const el of document.querySelectorAll('[aria-label], h1, h2, [role="heading"], span, div, p')) {
         const aria = norm(el.getAttribute && el.getAttribute('aria-label'));
+        // Nur Blatt-Text mit wenig Inhalt, sonst wuerde jeder Container-Text gescannt.
+        if (!aria && el.children && el.children.length > 0) continue;
         const t = aria || norm(el.innerText || el.textContent);
         if (!t) continue;
         if ((/\b202[67]\b/.test(t) || /\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\b/i.test(t)) && out.candidates.length < 40) out.candidates.push(t.slice(0, 180));
