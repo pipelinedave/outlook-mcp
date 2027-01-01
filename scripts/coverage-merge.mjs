@@ -1,11 +1,19 @@
 #!/usr/bin/env node
-// Merges Chromium-side (V8 precise coverage) execution counts into a node lcov report.
+// Merges Chromium-side (V8 precise coverage) execution data into a node lcov report.
 //
 // Why: code inside page.evaluate(() => ...) callbacks runs in the browser, so node's
 // coverage shows those lines as never executed. The browser dumps (written by
-// tests/integration/browser-coverage.mjs) carry the raw V8 ranges plus the script source.
+// tests/integration/helpers/browser-coverage.mjs) carry the raw V8 ranges plus the script source.
 // A browser function is mapped to a repo file by exact source text (evaluate callbacks
 // have no URL). Executed browser lines raise the hit count of the matching lcov DA line.
+//
+// Branches (union): V8 block ranges (function ranges[1..]) are branch points too. Each
+// browser block is identified by its repo-file offset (stable across dumps and runs), so
+// the same block seen in several browser runs is deduplicated and counted with the MAXIMUM
+// hit count. Per line, browser blocks are paired ordinally with the node BRDA entries of
+// that line (both sides are source-ordered); the pair takes max(node taken, browser count).
+// Browser blocks without a node counterpart on that line are added as new BRDA entries.
+// Node branches are never lowered. BRF/BRH are recomputed from the merged BRDA data.
 //
 // Usage: node scripts/coverage-merge.mjs --lcov <node.lcov> --browser <dir> --out <merged.lcov> [--root <repo>]
 // Prints a summary per file and the total line/branch numbers.
@@ -69,6 +77,15 @@ function addHit(rel, line, count) {
   const m = hits.get(rel);
   m.set(line, Math.max(m.get(line) ?? 0, count));
 }
+// brBlocks[rel] = Map(identity "start-end" (repo offsets) -> { line, start, count }) — max per identity
+const brBlocks = new Map();
+function addBlock(rel, start, end, line, count) {
+  if (!brBlocks.has(rel)) brBlocks.set(rel, new Map());
+  const m = brBlocks.get(rel);
+  const key = `${start}-${end}`;
+  const prev = m.get(key);
+  if (!prev || count > prev.count) m.set(key, { line, start, count });
+}
 
 const dumps = fs.existsSync(browserDir)
   ? fs.readdirSync(browserDir).filter((f) => f.endsWith('.json')).map((f) => path.join(browserDir, f))
@@ -117,6 +134,16 @@ for (const file of dumps) {
           if (c < 0) continue;
           addHit(rf.rel, ln, c);
         }
+        // Branch blocks: V8 block ranges below the function range (ranges[0]).
+        for (const r of fn.ranges.slice(1)) {
+          const rs = r.startOffset - start;
+          const re = Math.min(r.endOffset, src.length) - start;
+          if (rs < 0 || re > text.length || re <= rs) continue;
+          const bStart = base + rs;
+          const bEnd = base + re;
+          const ln = lineOf(starts, bStart);
+          addBlock(rf.rel, bStart, bEnd, ln, r.count);
+        }
       }
       if (matched) mappedFns++;
       else unmappedFns++;
@@ -124,33 +151,52 @@ for (const file of dumps) {
   }
 }
 
-// Rewrite the node lcov: raise DA hit counts, add DA for browser-only code lines.
-// Node lcov can contain the same SF several times (child processes). Merge per file first:
-// DA = max hit per line across blocks. Output one block per file.
+// Parse node lcov. Same SF can appear several times (child processes): merge per file.
+//   DA: line -> max hits; BRDA: "line,block,branch" -> max taken ('-' = 0); FN/FNDA passthrough.
 const lcov = fs.readFileSync(lcovIn, 'utf8').split('\n');
-const perFile = new Map(); // rel -> Map(line -> hits)
-const passthrough = []; // non-DA/LF/LH records for the first block of each file (FN/FNDA/BRDA/...)
+const perFile = new Map(); // rel -> { da: Map<line,hits>, br: Map<key,{line,block,branch,taken}>, fn: [] }
 let cur = null;
+function file(rel) {
+  if (!perFile.has(rel)) perFile.set(rel, { da: new Map(), br: new Map(), fn: [], fnda: new Map() });
+  return perFile.get(rel);
+}
 for (const l of lcov) {
-  if (l.startsWith('SF:')) cur = l.slice(3);
-  else if (cur === null) continue;
+  if (l.startsWith('SF:')) {
+    cur = l.slice(3);
+    file(cur);
+  } else if (cur === null) continue;
   else if (l === 'end_of_record') cur = null;
   else if (l.startsWith('DA:')) {
     const [ln, h] = l.slice(3).split(',');
-    if (!perFile.has(cur)) perFile.set(cur, new Map());
-    const m = perFile.get(cur);
+    const m = file(cur).da;
     m.set(Number(ln), Math.max(m.get(Number(ln)) ?? 0, Number(h)));
-  } else if (!l.startsWith('LF:') && !l.startsWith('LH:')) {
-    passthrough.push({ rel: cur, line: l });
+  } else if (l.startsWith('BRDA:')) {
+    const [ln, block, branch, taken] = l.slice(5).split(',');
+    const t = taken === '-' ? 0 : Number(taken);
+    const key = `${ln},${block},${branch}`;
+    const m = file(cur).br;
+    const prev = m.get(key);
+    m.set(key, { line: Number(ln), block, branch, taken: Math.max(prev?.taken ?? 0, t), seen: true });
+  } else if (l.startsWith('FN:') || l.startsWith('FNDA:') || l.startsWith('FNF:') || l.startsWith('FNH:')) {
+    // FN/FNDA are kept from the first block only (not merged across processes).
+    const f = file(cur);
+    if (l.startsWith('FN:') && !f.fn.some((x) => x === l)) f.fn.push(l);
+  } else if (!l.startsWith('LF:') && !l.startsWith('LH:') && !l.startsWith('BRF:') && !l.startsWith('BRH:')) {
+    // other records (TN, etc.) are ignored
   }
-  if (cur !== null && !perFile.has(cur) && l.startsWith('SF:')) perFile.set(cur, new Map());
 }
 
 let browserLinesExecuted = 0;
 let browserLinesAdded = 0;
+let browserBlocksTotal = 0;
+let browserBlocksExecuted = 0;
+let browserBranchesAdded = 0;
+let branchesRaised = 0;
 const summary = new Map();
 const out = [];
-for (const [rel, da] of [...perFile.entries()].sort()) {
+for (const [rel, f] of [...perFile.entries()].sort()) {
+  const da = f.da;
+  // --- lines ---
   const extra = hits.get(rel);
   if (extra) {
     for (const [ln, c] of extra) {
@@ -163,31 +209,88 @@ for (const [rel, da] of [...perFile.entries()].sort()) {
       }
     }
   }
+  // --- branches ---
+  // Group node BRDA by line (source order = block, branch), browser blocks by line (source order = start).
+  const nodeByLine = new Map();
+  for (const b of f.br.values()) {
+    if (!nodeByLine.has(b.line)) nodeByLine.set(b.line, []);
+    nodeByLine.get(b.line).push(b);
+  }
+  for (const list of nodeByLine.values()) {
+    list.sort((a, b) => (Number(a.block) - Number(b.block)) || (Number(a.branch) - Number(b.branch)));
+  }
+  const blockByLine = new Map();
+  for (const blk of brBlocks.get(rel)?.values() ?? []) {
+    if (!blockByLine.has(blk.line)) blockByLine.set(blk.line, []);
+    blockByLine.get(blk.line).push(blk);
+  }
+  for (const list of blockByLine.values()) list.sort((a, b) => a.start - b.start);
+  const brdaOut = [];
+  const lines = new Set([...nodeByLine.keys(), ...blockByLine.keys()]);
+  for (const ln of [...lines].sort((a, b) => a - b)) {
+    const nodes = nodeByLine.get(ln) ?? [];
+    const blocks = blockByLine.get(ln) ?? [];
+    blocks.forEach((blk, i) => {
+      browserBlocksTotal++;
+      if (blk.count > 0) browserBlocksExecuted++;
+      if (i < nodes.length) {
+        const nb = nodes[i];
+        if (blk.count > nb.taken) {
+          nb.taken = blk.count;
+          branchesRaised++;
+        }
+      } else {
+        // browser-only branch point: new block id beyond the node ids of this line
+        browserBranchesAdded++;
+        nodes.push({ line: ln, block: String(100 + i), branch: '0', taken: blk.count, seen: true });
+      }
+    });
+    for (const nb of nodes) brdaOut.push(nb);
+  }
+  // Branch data also for lines where node had none but browser-only blocks exist handled above.
+  const brf = brdaOut.length;
+  const brh = brdaOut.filter((b) => b.taken > 0).length;
+
   const lineNums = [...da.keys()].sort((a, b) => a - b);
   const lf = lineNums.length;
   const lh = lineNums.filter((ln) => da.get(ln) > 0).length;
   out.push(`SF:${rel}`);
+  for (const fnl of f.fn) out.push(fnl);
   for (const ln of lineNums) out.push(`DA:${ln},${da.get(ln)}`);
-  for (const p of passthrough) if (p.rel === rel) out.push(p.line);
-  out.push(`LF:${lf}`, `LH:${lh}`, 'end_of_record');
-  summary.set(rel, { lf, lh });
+  out.push(`LF:${lf}`, `LH:${lh}`);
+  for (const b of brdaOut) out.push(`BRDA:${b.line},${b.block},${b.branch},${b.taken}`);
+  out.push(`BRF:${brf}`, `BRH:${brh}`, 'end_of_record');
+  summary.set(rel, { lf, lh, brf, brh });
 }
 fs.writeFileSync(lcovOut, out.join('\n') + '\n');
 
-// Totals from the merged per-file DA data.
+// Totals from the merged per-file data.
 function totals(map) {
   let lf = 0;
   let lh = 0;
+  let brf = 0;
+  let brh = 0;
   for (const v of map.values()) {
     lf += v.lf;
     lh += v.lh;
+    brf += v.brf;
+    brh += v.brh;
   }
-  return { lf, lh, pct: lf ? ((lh / lf) * 100).toFixed(2) : '0.00' };
+  return {
+    lf,
+    lh,
+    brf,
+    brh,
+    pct: lf ? ((lh / lf) * 100).toFixed(2) : '0.00',
+    brPct: brf ? ((brh / brf) * 100).toFixed(2) : '0.00',
+  };
 }
 const tot = totals(summary);
 console.log(`[coverage-merge] dumps=${dumps.length} mappedFns=${mappedFns} unmappedFns=${unmappedFns}`);
 for (const [rel, v] of [...summary.entries()].sort()) {
-  console.log(`  ${rel}: ${v.lh}/${v.lf} lines`);
+  console.log(`  ${rel}: ${v.lh}/${v.lf} lines, ${v.brh}/${v.brf} branches`);
 }
 console.log(`[coverage-merge] browser lines executed=${browserLinesExecuted} added-as-DA=${browserLinesAdded}`);
+console.log(`[coverage-merge] browser blocks=${browserBlocksTotal} executed=${browserBlocksExecuted} new-branches=${browserBranchesAdded} raised=${branchesRaised}`);
 console.log(`[coverage-merge] TOTAL lines ${tot.lh}/${tot.lf} = ${tot.pct}%`);
+console.log(`[coverage-merge] TOTAL branches ${tot.brh}/${tot.brf} = ${tot.brPct}%`);
