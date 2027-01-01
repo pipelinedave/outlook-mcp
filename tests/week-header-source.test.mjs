@@ -307,6 +307,55 @@ describe('FIX 1 — ECHTER Pfad: readRenderedCalendarWeek gegen das Live-DOM', (
       'beide Nav-Labels stehen in weekNavCandidates (diagnostisch sichtbar)');
   });
 
+  test('Header-Collector verwirft unsichtbare, Event-artige und leere Kandidaten', async () => {
+    const banner = NODE({ tag: 'DIV', attrs: { role: 'banner' } });
+    const hidden = NODE({ tag: 'BUTTON', parent: banner, attrs: { 'aria-label': DISPLAYED }, offsetParent: null });
+    const timed = NODE({ tag: 'BUTTON', parent: banner, attrs: { 'aria-label': 'TeamSync, 10:00 to 11:00, Monday, September 28, 2026, Busy' } });
+    const untimed = NODE({ tag: 'BUTTON', parent: banner, attrs: { 'aria-label': DISPLAYED } });
+    const empty = NODE({ tag: 'BUTTON', parent: banner, attrs: { 'aria-label': '' } });
+    const columns = NODE({ tag: 'DIV', attrs: { role: 'columnheader', 'aria-label': 'Free Monday, September 28' } });
+    const c = await withDom([banner, hidden, timed, untimed, empty, columns], (page) => collectCalendarCandidates(page));
+
+    assert.deepEqual(c.headerTexts, [DISPLAYED]);
+    assert.deepEqual(c.dayHeaderTexts, []);
+    assert.ok(!c.navTexts.includes(DISPLAYED));
+    assert.equal(c.ariaButtonCount, 0, 'nur aria-label-Buttons zaehlen im Diagnose-Sample');
+  });
+
+  test('Body-Text-Fallback akzeptiert Wochentag+Datum und Range, ignoriert Event und lange Zeilen', async () => {
+    const prev = globalThis.document;
+    globalThis.document = {
+      ...docOf([]),
+      body: { innerText: [
+        'Monday, 28. September',
+        'TeamSync, 10:00 to 11:00, Monday, September 28, 2026, Busy',
+        '28.9. – 4.10.2026',
+        `Monday ${'x'.repeat(80)}`
+      ].join('\n') }
+    };
+    try {
+      const c = await collectCalendarCandidates(fakePage([]));
+      assert.deepEqual(c.dayHeaderTexts, ['Monday, 28. September', '28.9. – 4.10.2026']);
+    } finally {
+      globalThis.document = prev;
+    }
+  });
+
+  test('Body-Text-Ausnahme wird defensiv ignoriert, Kollektor liefert weiterhin Ergebnis', async () => {
+    const prev = globalThis.document;
+    globalThis.document = {
+      querySelectorAll: () => [],
+      get body() { throw new Error('body unavailable'); }
+    };
+    try {
+      const c = await collectCalendarCandidates(fakePage([]));
+      assert.deepEqual(c.dayHeaderTexts, []);
+      assert.equal(c.collectError, undefined);
+    } finally {
+      globalThis.document = prev;
+    }
+  });
+
   test('der verworfene echte Header wird als Header erkannt, nicht als Muell (header-misclassified)', async () => {
     // Der Knoten "21–27 September, 2026 (Week 39) " stand im Live-DOM und wurde
     // vom Kollektor als Event-Kandidat verworfen (reason 'header-misclassified').

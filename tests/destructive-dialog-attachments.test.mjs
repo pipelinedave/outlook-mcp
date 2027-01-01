@@ -214,3 +214,79 @@ describe('_listAttachmentsInner: Ergebnis-Aufbereitung', () => {
     assert.match(r.hint, /Keine Anlagen/);
   });
 });
+
+const attachmentNode = ({ tag = 'DIV', attrs = {}, text = '', children = [], rect = { width: 120, height: 80 }, parent = null } = {}) => ({
+  tagName: tag,
+  innerText: text,
+  parentElement: parent,
+  children,
+  getAttribute(name) { return attrs[name] ?? null; },
+  querySelectorAll(selector) {
+    const selectors = selector.split(',').map((value) => value.trim());
+    return children.filter((child) => selectors.some((value) => {
+      if (value.includes('aria-label') && value.includes('ttachment')) return /attachment|anlage/i.test(child.getAttribute('aria-label') || '');
+      if (value.includes('aria-label') && value.includes('nlagen')) return /anlagen/i.test(child.getAttribute('aria-label') || '');
+      if (value.includes('listitem')) return child.getAttribute('role') === 'listitem';
+      if (value.includes('option')) return child.getAttribute('role') === 'option';
+      if (value.includes('button')) return child.getAttribute('role') === 'button' || child.tagName === 'BUTTON';
+      if (value === 'a') return child.tagName === 'A';
+      if (value.includes('span[title]')) return child.tagName === 'SPAN' && child.getAttribute('title');
+      if (value.includes('div[title]')) return child.tagName === 'DIV' && child.getAttribute('title');
+      if (value === 'img') return child.tagName === 'IMG';
+      return false;
+    }));
+  },
+  querySelector(selector) {
+    if (selector.includes('role="main"') || selector.includes('aria-label="Reading Pane"') || selector.includes('aria-label="Lesebereich"') || selector.includes('ItemPartView')) return this;
+    return this.querySelectorAll(selector)[0] || null;
+  },
+  closest(selector) { return selector.includes('data-convid') ? null : null; },
+  getBoundingClientRect() { return rect; }
+});
+
+describe('OwaClient._scanAttachments: Container-, Fallback- und Inline-Pfade', () => {
+  const scanWithPane = async (pane) => {
+    const prev = globalThis.document;
+    globalThis.document = { querySelector: () => pane };
+    try { return await new OwaClient()._scanAttachments(fakePage()); }
+    finally { globalThis.document = prev; }
+  };
+
+  test('kein Reading Pane -> strukturierter Fehler', async () => {
+    assert.deepEqual(await scanWithPane(null), { error: 'Lesebereich nicht gefunden' });
+  });
+
+  test('Attachment-Container akzeptiert typbasierten Dateinamen; Fallback bleibt unnoetig', async () => {
+    const chip = attachmentNode({ tag: 'BUTTON', attrs: { 'aria-label': 'Outlook Item' }, text: 'Outlook Item' });
+    const container = attachmentNode({ attrs: { 'aria-label': 'Attachments' }, children: [chip] });
+    const image = attachmentNode({ tag: 'IMG', attrs: { src: 'blob:abc', alt: 'tiny' }, rect: { width: 99, height: 80 } });
+    const pane = attachmentNode({ children: [container, image] });
+    const r = await scanWithPane(pane);
+    assert.equal(r.containerCount, 1);
+    assert.equal(r.chips.length, 1);
+    assert.equal(r.chips[0].name, 'Outlook Item');
+    assert.deepEqual(r.inlineImages, []);
+  });
+
+  test('Container leer laesst strikten Fallback laufen; dedupliziert Namen und erkennt Inline-Bilder', async () => {
+    const fallback = attachmentNode({ tag: 'A', attrs: { title: 'report.pdf' } });
+    const duplicate = attachmentNode({ tag: 'A', attrs: { title: 'report.pdf' } });
+    const blank = attachmentNode({ tag: 'BUTTON', attrs: { 'aria-label': '' } });
+    const container = attachmentNode({ attrs: { 'aria-label': 'Attachments' }, children: [] });
+    const image = attachmentNode({ tag: 'IMG', attrs: { src: 'data:image/png;base64,AAA', alt: 'img.png' }, rect: { width: 120.5, height: 80.4 } });
+    const pane = attachmentNode({ children: [container, fallback, duplicate, blank, image] });
+    const r = await scanWithPane(pane);
+    assert.equal(r.containerCount, 1);
+    assert.deepEqual(r.chips.map((item) => item.name), ['report.pdf']);
+    assert.deepEqual(r.inlineImages, [{ srcType: 'data', alt: 'img.png', width: 121, height: 80 }]);
+  });
+
+  test('Strict-Fallback lehnt unbekannte Dateinamen ab und zu kleine Bilder werden ignoriert', async () => {
+    const noExtension = attachmentNode({ tag: 'BUTTON', attrs: { title: 'Open this item' }, text: 'Open this item' });
+    const image = attachmentNode({ tag: 'IMG', attrs: { src: 'data:image/png;base64,AAA', alt: '' }, rect: { width: 100, height: 59 } });
+    const pane = attachmentNode({ children: [noExtension, image] });
+    const r = await scanWithPane(pane);
+    assert.deepEqual(r.chips, []);
+    assert.deepEqual(r.inlineImages, []);
+  });
+});

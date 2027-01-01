@@ -1224,6 +1224,31 @@ describe('OwaClient attachments, toggleFlag, archiveEmail, discardDraft', () => 
     });
   });
 
+  test('saveAttachments: chips mit label im Container- und strict-Fallback-Pfad werden aufgeloest', async () => {
+    const client = new OwaClient('d-velop.de');
+    const chip = makeEl({ tagName: 'BUTTON', attrs: { role: 'button', 'aria-label': 'Outlook Item' }, innerText: 'Outlook Item' });
+    const container = makeEl({ attrs: { 'aria-label': 'Attachments' }, children: [chip] });
+    const image = makeEl({ tagName: 'IMG', attrs: { src: 'data:image/png;base64,AAAA', alt: 'inline.png' }, rect: { width: 120, height: 80 } });
+    const paneDom = makeEl({ attrs: { role: 'main' }, children: [container, image] });
+    const handles = [chipHandleFor(chip), chipHandleFor(chip)];
+    let handleIndex = 0;
+    const page = makeBasePage({
+      waitForSelector: async () => true,
+      $$: async () => [{ click: async () => {} }],
+      evaluateHandle: async (fn, ...args) => handleArrayFor(fn(...args), () => handles[handleIndex++]),
+      $: async () => null
+    });
+    client.getPage = async () => page;
+
+    await withFakeDom(paneDom, async () => {
+      const res = await client.saveAttachments({ index: 0, destDir: tmpDir, includeInlineImages: false });
+      assert.equal(res.success, false);
+      assert.equal(res.failed.length, 1);
+      assert.equal(res.failed[0].name, 'Outlook Item');
+      assert.deepEqual(res.scanned.inlineImageCount, 1);
+    });
+  });
+
   test('saveAttachments: Weg B — Inline-Bild wird gespeichert, wenn kein Chip ueber Weg A ging', async () => {
     const client = new OwaClient('d-velop.de');
     const inlineImg = makeEl({
