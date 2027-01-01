@@ -33,3 +33,4 @@ create_reply_draft_*.mjs
 dump_*.mjs
 sf_ticket_*.txt
 sf_*.txt
+coverage-browser/

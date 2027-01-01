@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
+import { instrumentContext } from './browser-coverage.mjs';
 
 const CANDIDATES = [
   process.env.PW_CHROMIUM_EXE,
@@ -28,7 +29,7 @@ export async function launchBrowser() {
 
 // Lädt ein HTML-Fixture als echte Seite (about:blank-Origin, kein Netzwerk).
 export async function openFixture(browser, html) {
-  const context = await browser.newContext();
+  const context = instrumentContext(await browser.newContext());
   const page = await context.newPage();
   await page.setContent(html);
   return { context, page };
