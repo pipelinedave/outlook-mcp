@@ -225,6 +225,27 @@ describe('navigateCalendarToWeekContaining', () => {
     });
   });
 
+  test('optimierter Goto wirft -> proven URL erreicht Kalender und Zielwoche', async () => {
+    await withDoc({ document: docOf(weekNodes(WEEK_HEADER_TARGET)), window: WIN_FAKE }, async () => {
+      let gotoCalls = 0;
+      const page = makePage({
+        url: 'https://outlook.office.com/mail/inbox',
+        goto: async (url, p) => {
+          gotoCalls++;
+          if (gotoCalls === 1) throw new Error('optimized URL failed');
+          p._url = url;
+        }
+      });
+      const client = new OwaClient(null);
+
+      const res = await client.navigateCalendarToWeekContaining(page, '2026-09-30');
+      assert.equal(gotoCalls, 2, 'proven URL muss nach dem optimierten Navigationsfehler folgen');
+      assert.equal(page.gotos[1], 'https://outlook.office.com/calendar/view/week');
+      assert.equal(res.mondayIso, '2026-09-28');
+      assert.equal(res.clicks, 0);
+    });
+  });
+
   test('Zielwoche bereits gerendert -> sofortiger Return ohne Klicks', async () => {
     await withDoc({ document: docOf(weekNodes(WEEK_HEADER_TARGET)), window: WIN_FAKE }, async () => {
       const page = makePage();
