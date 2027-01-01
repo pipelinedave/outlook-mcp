@@ -927,6 +927,18 @@ describe('OwaClient attachments, toggleFlag, archiveEmail, discardDraft', () => 
     await assert.rejects(() => client._openEmailForAttachments({ index: 0 }), /Keine E-Mails/);
   });
 
+  test('saveAttachments: fehlender Lesebereich wird als Fehler weitergegeben', async () => {
+    const client = new OwaClient('d-velop.de');
+    client._openEmailForAttachments = async () => makeBasePage();
+
+    await withFakeDom(makeEl({}), async () => {
+      await assert.rejects(
+        () => client.saveAttachments({ index: 0, destDir: tmpDir }),
+        /Lesebereich nicht gefunden/
+      );
+    });
+  });
+
   // =====================================================================
   // BATCH 7b — _openEmailForAttachments: folder-Zweig + id-Pfad
   // (Luecken: navigateFolder-Verdrahtung, id-Zeile finden+klicken,
