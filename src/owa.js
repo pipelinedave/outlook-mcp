@@ -2637,6 +2637,13 @@ export async function readRenderedMonthView(page) {
         const t = aria || norm(el.innerText || el.textContent);
         if (!t) continue;
         if ((/\b202[67]\b/.test(t) || /\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\b/i.test(t)) && out.candidates.length < 40) out.candidates.push(t.slice(0, 180));
+        // Picker-Labels ("…, select to change the month") sind KEIN angezeigter Header:
+        // sie gehen in out.pickers (Fallback-Zweig), sonst matcht das Wort "month" den Header-Regex.
+        const isPicker = /\bselect to change the month\b|\bmonth picker\b|\bmonatsauswahl\b|monat ausw[äa]hlen/i.test(t);
+        if (isPicker) {
+          out.pickers.push(t.slice(0, 200));
+          continue;
+        }
         const isHeader = /jump to|specific date|date range|month|monat|datum|date picker/i.test(t)
           || /calendar.*(?:month|monat)|(?:month|monat).*calendar/i.test(t)
           || ((el.matches?.('h1, h2, [role="heading"]') || Boolean(aria)) && /\b\d{4}\b/.test(t));

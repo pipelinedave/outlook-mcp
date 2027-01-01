@@ -51,15 +51,32 @@ describe('readRenderedMonthView (echter DOM)', () => {
     }
   });
 
-  test('Picker-Label mit "month" wird als displayed-header gelesen (Picker-Zweig bleibt unerreichbar)', async () => {
-    // Befund: der Regex isHeader matcht "month" -> Label wird zum Header.
-    // out.pickers wird im Code nie befuellt, daher erreicht pick(...,'month-picker') nie einen Treffer.
+  test('Picker-Label "…, select to change the month" wird als month-picker gelesen', async () => {
+    // Produktfehler (behoben): der isHeader-Regex matchte das Wort "month" im Picker-Label,
+    // out.pickers wurde nie befuellt und der Picker-Fallback war tot.
     const { context, page } = await openFixture(browser, PICKER_ONLY_FIXTURE);
     try {
       const r = await readRenderedMonthView(page);
-      assert.equal(r.source, 'displayed-header');
+      assert.equal(r.source, 'month-picker');
       assert.equal(r.year, 2027);
       assert.equal(r.month, 3);
+      assert.equal(r.readError, undefined);
+    } finally {
+      await context.close();
+    }
+  });
+
+  test('Displayed-Header gewinnt gegenueber dem Picker, wenn beide vorhanden sind', async () => {
+    const html = `<!doctype html><html><body>
+      <h1 aria-label="December 2026, Jump to a specific date or date range.">December 2026</h1>
+      <button aria-label="January 2027, select to change the month">picker</button>
+    </body></html>`;
+    const { context, page } = await openFixture(browser, html);
+    try {
+      const r = await readRenderedMonthView(page);
+      assert.equal(r.source, 'displayed-header');
+      assert.equal(r.month, 12);
+      assert.equal(r.year, 2026);
     } finally {
       await context.close();
     }
