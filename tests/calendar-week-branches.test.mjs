@@ -121,3 +121,133 @@ describe('Wochenpfad: Zweige ausserhalb des Happy-Path', () => {
     assert.equal(res.rangeVerified, false);
   });
 });
+
+// ===========================================================================
+// Cluster B3: Klickpfad-Guards + Re-Poll der Wochenpfad-Schleife
+// (_listCalendarEventsWeek). Gleicher Fake-DOM-Harness (buildCalendar aus
+// calendar-list.test.mjs, jetzt mit B3-Knobs).
+// ===========================================================================
+const warpTimeB3 = (msPerCall, fn) => {
+  const realNow = Date.now;
+  let calls = 0;
+  Date.now = () => { calls++; return realNow() + calls * msPerCall; };
+  return Promise.resolve(fn()).finally(() => { Date.now = realNow; });
+};
+
+describe('Wochenpfad: Klickpfad-Guards und Re-Poll (Cluster B3)', () => {
+  before(() => {
+    browserManager.ensureContext = async () => ({ page: activeCal.page, context: {} });
+    browserManager.resetForTest();
+    globalThis.window = { getComputedStyle: () => ({ display: 'block', visibility: 'visible', position: 'static' }) };
+  });
+  after(() => {
+    browserManager.ensureContext = realEnsure;
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  });
+
+  // DIREKTER Aufruf des Wochenpfads: listCalendarEvents faengt den GUARD-1-
+  // Throw (shows not the requested week)ab und faellt auf die
+  // Monatsansicht zurueck (shouldFallbackToMonth). Fuer die Klickpfad-Guards
+  // wird der rohe Ausgang der Wochen-Schleife gebraucht — derselbe Stil wie
+  // week-navigation.test.mjs (exportierte Produktionsfunktion direkt fahren).
+  const runWeek = async (cal, start, end) => {
+    activeCal = cal;
+    return new OwaClient()._listCalendarEventsWeek({ start, end, plan: null });
+  };
+
+  test('Label-Verriegelung: next-Button nennt eine fremde Woche -> Konflikt-Guard ohne Klick', async () => {
+    // View KW 39 (09-21), Ziel 09-28. Das next-Button-Label nennt 05.–11. Oktober
+    // (10-05): weder Zielwoche noch adjazent -> label-header-conflict. Die
+    // label-abgeleitete Woche (labelWeek - 1 Schritt = 09-28) ersetzt den
+    // stale Header-Read; die Schleife bricht auf targetWeek ab. Der finale
+    // Re-Poll liest aber den ECHTEN Header (09-21) — GUARD 1 wirft ehrlich,
+    // es werden keine Daten der falschen Woche behauptet.
+    const cal = buildCalendar({
+      displayedMonday: '2026-09-21',
+      nextLabelMonday: '2026-10-05',
+      events: ['TeamSync, 10:00 to 11:00, Monday, September 21, 2026, Busy']
+    });
+    await assert.rejects(
+      () => runWeek(cal, '2026-09-28', '2026-10-04'),
+      (e) => {
+        assert.match(e.message, /nicht die angefragte Woche/);
+        assert.equal(e.diagnostics.buttonClicks, 0, 'Label-Verriegelung: kein Klick gefahren');
+        return true;
+      }
+    );
+    assert.deepEqual(cal.state.clicks, [], 'der Konflikt-Guard verbietet den Klick');
+  });
+
+  test('Klick in die Gegenrichtung -> week-overshoot, GUARD 1 wirft mit Abbruchgrund', async () => {
+    // View 09-21, Ziel 10-05 (Delta +2 — noch im Klick-Budget). Der next-Klick
+    // bewegt die View RUECKWARTS -> effect 'overshoot': kein Blindklick mehr,
+    // GUARD 1 wirft mit benanntem Abbruchgrund.
+    const cal = buildCalendar({
+      displayedMonday: '2026-09-21',
+      miswired: 'backwards-after-click',
+      events: ['Alt, 11:00 to 12:00, Monday, September 21, 2026, Busy']
+    });
+    await assert.rejects(
+      () => runWeek(cal, '2026-10-05', '2026-10-11'),
+      (e) => {
+        assert.match(e.message, /nicht die angefragte Woche/);
+        assert.equal(e.diagnostics.abortReason, 'week-overshoot');
+        return true;
+      }
+    );
+    assert.deepEqual(cal.state.clicks, ['next'], 'genau ein (missverdrahteter) Klick wurde gefahren');
+  });
+
+  test('Header nach dem Klick unlesbar -> click-unverified, kein "changed"-Fortsetzen', async () => {
+    const cal = buildCalendar({
+      displayedMonday: '2026-09-21',
+      miswired: 'unreadable-after-click',
+      events: ['Alt, 11:00 to 12:00, Monday, September 21, 2026, Busy']
+    });
+    await warpTimeB3(500, () => assert.rejects(
+      () => runWeek(cal, '2026-09-28', '2026-10-04'),
+      (e) => {
+        assert.match(e.message, /nicht die angefragte Woche/);
+        assert.equal(e.diagnostics.abortReason, 'click-unverified');
+        return true;
+      }
+    ));
+    assert.deepEqual(cal.state.clicks, ['next']);
+  });
+
+  test('Keine Wochen-Buttons -> button-ineffective, GUARD 1 wirft, keine falschen Daten', async () => {
+    const cal = buildCalendar({
+      displayedMonday: '2026-09-21',
+      noNavButtons: true,
+      events: ['Alt, 11:00 to 12:00, Monday, September 21, 2026, Busy']
+    });
+    await assert.rejects(
+      () => runWeek(cal, '2026-09-28', '2026-10-04'),
+      (e) => {
+        assert.match(e.message, /nicht die angefragte Woche/);
+        assert.equal(e.diagnostics.abortReason, 'button-ineffective');
+        return true;
+      }
+    );
+    assert.deepEqual(cal.state.clicks, []);
+  });
+
+  test('Chrome verschwindet nach der Erst-Wartephase -> viewNotReady-Guard im Klickpfad', async () => {
+    // Die Erst-Wartephase liest noch Header (09-21) + Events; die vier
+    // Fallback-Navigationen aendern die View nicht. Ab Read 11 (Erst-Warten
+    // 2 Reads + 4 Fallbacks x 2 Reads) fehlt die Banner-Chrome: der
+    // Guard-Read im Klickpfad findet die Ansicht nicht gerendert ->
+    // viewNotReady-Guard (KEIN Klick) -> Schleife wartet und meldet den
+    // vorzeitigen navigation-Ende ehrlich im Hinweis.
+    const cal = buildCalendar({
+      displayedMonday: '2026-09-21',
+      chromeGoneAfterReads: 11,
+      events: ['Alt, 11:00 to 12:00, Monday, September 21, 2026, Busy']
+    });
+    const res = await warpTimeB3(500, () => runWeek(cal, '2026-09-28', '2026-10-04'));
+    assert.equal(cal.state.clicks.length, 0, 'der Guard verbietet den Klick auf ungerenderter Ansicht');
+    assert.equal(res.weekVerified, false, 'ohne lesbaren Header kein Wochen-Nachweis');
+    assert.match(res.note, /view-not-ready/, 'der navigation-Ende wird ehrlich gemeldet');
+  });
+});

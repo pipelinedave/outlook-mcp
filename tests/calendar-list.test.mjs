@@ -104,13 +104,30 @@ const weekLabel = (mondayIso) => {
   return `${a.getDate()} ${MONTH_EN[a.getMonth()]} – ${b.getDate()} ${MONTH_EN[b.getMonth()]}, ${a.getFullYear()}`;
 };
 
-const buildCalendar = ({ displayedMonday, events = [], eventsByWeek = null, hydrateTo = null }) => {
+// Kompakte Nav-Button-Form ("21–27 September, 2026") — das Format, das
+// parseNavWeekRange beherrscht (belegt in week-navigation.test.mjs).
+const navRangeLabel = (mondayIso) => {
+  const a = new Date(mondayIso + 'T00:00:00');
+  const b = new Date(a.getTime() + 6 * 86400000);
+  if (a.getMonth() !== b.getMonth()) return weekLabel(mondayIso);
+  return `${a.getDate()}–${b.getDate()} ${MONTH_EN[a.getMonth()]}, ${a.getFullYear()}`;
+};
+
+const buildCalendar = ({
+  displayedMonday, events = [], eventsByWeek = null, hydrateTo = null,
+  // Cluster-B3-Knobs (alle optional; Default aendert das bisherige Verhalten NICHT):
+  noNavButtons = false,        // keine Prev/Next-Buttons (Klickpfad findet nichts)
+  miswired = null,             // 'backwards-after-click' | 'unreadable-after-click'
+  nextLabelMonday = null,      // next-Button nennt diese Woche statt monday+7
+  chromeGoneAfterReads = null, // Banner-Chrome (Header+Nav) verschwindet ab Read N
+  compactNavLabels = false     // Nav-Labels im parsebaren Kompakt-Format
+}) => {
   // hydrateTo (Runde 3): { afterMs, labels } — bis afterMs werden `events`
   // geliefert, danach `labels`. Simuliert OWA-Lazy-Hydration: Header sofort
   // da, Event-Grid faellt gestaffelt ein. Die Uhr ist VIRTUELL: das Fake-
   // page.waitForTimeout dreht state.fakeMs weiter (reale Wanduhr bleibt in
   // Tests bei ~0 — daher nicht Date.now()).
-  const state = { monday: displayedMonday, clicks: [], fakeMs: 0, startFakeMs: null };
+  const state = { monday: displayedMonday, clicks: [], fakeMs: 0, startFakeMs: null, reads: 0, headerGone: false };
   const labelsFor = () => {
     if (hydrateTo && Array.isArray(hydrateTo.labels)) {
       if (state.startFakeMs === null) state.startFakeMs = state.fakeMs;
@@ -121,16 +138,24 @@ const buildCalendar = ({ displayedMonday, events = [], eventsByWeek = null, hydr
   const nodes = () => {
     const banner = mkNode({ tag: 'DIV', attrs: { role: 'banner' } });
     const list = [banner];
-    list.push(mkNode({
-      tag: 'BUTTON', parent: banner,
-      attrs: { 'aria-label': `${weekLabel(state.monday)}, Jump to a specific date or date range.` }
-    }));
-    list.push(mkNode({ tag: 'BUTTON', parent: banner, attrs: { role: 'button', 'aria-label': `Go to previous week ${weekLabel(addDays(state.monday, -7))}` } }));
-    list.push(mkNode({ tag: 'BUTTON', parent: banner, attrs: { role: 'button', 'aria-label': `Go to next week ${weekLabel(addDays(state.monday, 7))}` } }));
+    const chromeGone = chromeGoneAfterReads !== null && state.reads >= chromeGoneAfterReads;
+    if (!state.headerGone && !chromeGone) {
+      list.push(mkNode({
+        tag: 'BUTTON', parent: banner,
+        attrs: { 'aria-label': `${weekLabel(state.monday)}, Jump to a specific date or date range.` }
+      }));
+    }
+    if (!noNavButtons && !chromeGone) {
+      const navFmt = compactNavLabels ? navRangeLabel : weekLabel;
+      list.push(mkNode({ tag: 'BUTTON', parent: banner, attrs: { role: 'button', 'aria-label': `Go to previous week ${navFmt(addDays(state.monday, -7))}` } }));
+      const nextMonday = nextLabelMonday !== null ? nextLabelMonday : addDays(state.monday, 7);
+      list.push(mkNode({ tag: 'BUTTON', parent: banner, attrs: { role: 'button', 'aria-label': `Go to next week ${navFmt(nextMonday)}` } }));
+    }
     for (const label of labelsFor()) list.push(mkNode({ tag: 'DIV', attrs: { role: 'button', 'aria-label': label } }));
     return list;
   };
   const doc = () => {
+    state.reads++;
     const current = nodes();
     return {
       querySelectorAll: (sel) => current.filter((el) => selectorMatches(el, sel)),
@@ -152,11 +177,21 @@ const buildCalendar = ({ displayedMonday, events = [], eventsByWeek = null, hydr
             async waitFor() {
               if (!doc().querySelectorAll(selector)[0]) throw new Error('not visible');
             },
+            // Playwright-Semantik: Attribut wird beim AUFRUF vom Element geholt
+            // (der Klickpfad liest das Wochen-Ziel aus dem aria-label).
+            async getAttribute(name) {
+              const el = doc().querySelectorAll(selector)[0];
+              return el ? el.getAttribute(name) : null;
+            },
             async click() {
               const el = doc().querySelectorAll(selector)[0];
               if (!el) throw new Error('not found');
               const label = String(el.getAttribute('aria-label') || '');
-              if (/Go to next week/i.test(label)) { state.monday = addDays(state.monday, 7); state.clicks.push('next'); }
+              if (/Go to next week/i.test(label)) {
+                if (miswired === 'unreadable-after-click') state.headerGone = true;
+                state.monday = addDays(state.monday, miswired === 'backwards-after-click' ? -7 : 7);
+                state.clicks.push('next');
+              }
               else if (/Go to previous week/i.test(label)) { state.monday = addDays(state.monday, -7); state.clicks.push('prev'); }
               else state.clicks.push('other');
             }
