@@ -320,4 +320,143 @@ describe('Karten-Stapel-Evaluate: Blankett-Zweige (Cluster B13)', () => {
       assert.match(res.contentMarkdown, /Pane nach self-path/);
     });
   });
+});// =====================================================================
+// Cluster B15 (2027-01-02): Zweiter Read (containerPath-Evaluate,
+// src/owa.js 8680-8696) — Blankett-Zweige aus gaps-8:
+//   - 8682: zweiter Read findet das Pane nicht mehr (no-reading-pane)
+//   - 8686: Container-Pfad zeigt ins Leere (path-lost)
+//   - 8689: Zielkarte fehlt im Container (card-lost)
+//   - 8692 x2 + 8693 + 8694: Zielkarte hat leeren innerText/innerHTML
+//     (beide || ''-Stufen der Signatur, Text- und HTML-Fallback)
+// Mechanik: stateful page.evaluate-Stub — der zweite Read ist der einzige
+// Evaluate-Aufruf mit Argument-Objekt {containerPath, domIndex}; Vor ihm
+// wird das Fake-DOM passend zum Szenario mutiert (Re-Render-Simulation
+// zwischen Stapel-Erkennung und Zielkarten-Read).
+// =====================================================================
+describe('Zweiter Read (containerPath): Blankett-Zweige (Cluster B15)', () => {
+  const D3 = 'Gesendet: Tue 20 Oct 2026 08:00';
+
+  function buildStack() {
+    const card0 = makeEl({ tagName: 'SPAN', innerText: `${D1}\nAlte Nachricht`, innerHTML: '<p>Alte</p>' });
+    const card1 = makeEl({ tagName: 'SPAN', innerText: `${D2}\nMittel Nachricht`, innerHTML: '<p>Mittel</p>' });
+    const card2 = makeEl({ tagName: 'SPAN', innerText: `${D3}\nNeue Nachricht`, innerHTML: '<p>Neue</p>' });
+    const stack = makeEl({ children: [card0, card1, card2] });
+    const paneDom = makeEl({ attrs: { role: 'main' }, children: [stack] });
+    return { paneDom, stack, cards: [card0, card1, card2] };
+  }
+
+  function makeScenarioPage({ paneDom, stack, cards }, mutate) {
+    const readingPaneHandle = { $eval: async () => 'Thread', $$eval: async () => [], innerHTML: async () => '<p>Fallback-Pane</p>' };
+    return makeBasePage({
+      waitForSelector: async () => readingPaneHandle,
+      evaluate: async (fn, ...args) => {
+        const arg = args[0];
+        const isSecondRead = arg && typeof arg === 'object' && 'containerPath' in arg;
+        if (isSecondRead) mutate({ paneDom, stack, cards });
+        return fn(...args);
+      }
+    });
+  }
+
+  test('zweiter Read: Pane weg -> no-reading-pane -> ehrlicher Ganz-Pane-Fallback', async () => {
+    // 8682 (wahre Seite): Der zweite Read findet das Pane nicht mehr
+    // (Re-Render between Reads). Er gibt found:false zurueck; das
+    // Rendering faellt auf das Ganz-Pane-HTML zurueck.
+    const client = new OwaClient('d-velop.de');
+    const dom = buildStack();
+    const page = makeScenarioPage(dom, () => {
+      globalThis.document.querySelector = () => null;
+    });
+
+    await withFakeDom(dom.paneDom, async () => {
+      const res = await client._renderReadingPane(page);
+      assert.equal(res.renderStrategy, 'full-pane');
+      assert.match(res.contentMarkdown, /Fallback-Pane/);
+    });
+  });
+
+  test('zweiter Read: Kind-index fehlt im Pane -> path-lost -> Fallback', async () => {
+    // 8686 (wahre Seite): Der gespeicherte Container-Pfad zeigt auf ein
+    // Kind, das zwischen den Reads entfernt wurde.
+    const client = new OwaClient('d-velop.de');
+    const dom = buildStack();
+    const page = makeScenarioPage(dom, ({ paneDom }) => {
+      paneDom.children = [];
+    });
+
+    await withFakeDom(dom.paneDom, async () => {
+      const res = await client._renderReadingPane(page);
+      assert.equal(res.renderStrategy, 'full-pane', 'path-lost faellt auf das Ganz-Pane zurueck');
+      assert.match(res.contentMarkdown, /Fallback-Pane/);
+    });
+  });
+
+  test('zweiter Read: Zielkarte fehlt im Container -> card-lost -> Fallback', async () => {
+    // 8689 (wahre Seite): Container vorhanden, aber die Zielkarte an
+    // domIndex ist zwischen den Reads verschwunden.
+    const client = new OwaClient('d-velop.de');
+    const dom = buildStack();
+    const page = makeScenarioPage(dom, ({ stack }) => {
+      stack.children = [];
+    });
+
+    await withFakeDom(dom.paneDom, async () => {
+      const res = await client._renderReadingPane(page);
+      assert.equal(res.renderStrategy, 'full-pane', 'card-lost faellt auf das Ganz-Pane zurueck');
+      assert.match(res.contentMarkdown, /Fallback-Pane/);
+    });
+  });
+
+  test('zweiter Read: Karte mit leeren Text und HTML -> Signatur/Text/HTML-Faelle', async () => {
+    // 8692 x2 + 8693 + 8694: Die Zielkarte hat zwischen den Reads ihren
+    // Text verloren. Beide || ''-Stufen der Signatur, der Text- und der
+    // HTML-Ausdruck laufen ueber ihre rechte Seite; leeres HTML laesst
+    // den Konsistenz-Guard platzen -> Ganz-Pane-Fallback.
+    const client = new OwaClient('d-velop.de');
+    const dom = buildStack();
+    const page = makeScenarioPage(dom, ({ cards }) => {
+      for (const c of cards) {
+        c.innerText = '';
+        c.innerHTML = '';
+      }
+    });
+
+    await withFakeDom(dom.paneDom, async () => {
+      const res = await client._renderReadingPane(page);
+      assert.equal(res.renderStrategy, 'full-pane', 'leere Zielkarte (html="")plausiert den Guard');
+      assert.match(res.contentMarkdown, /Fallback-Pane/);
+    });
+  });
+});
+
+// =====================================================================
+// Cluster B15b (2027-01-02): Karten-Kopfzeilen-Disjunktion im
+// Stapel-Evaluate (src/owa.js 8597 + 8601) — gaps-8 anonymous_547:
+//   - 8597 x3: die drei nicht-abgedeckten Alternativen der dateText-
+//     Erkennung (compact-Wochenform, gepunktete Datumsform, Saved:-Praefix)
+//   - 8601: Von:/From:-Zeile setzt `from`
+// =====================================================================
+describe('Karten-Kopfzeilen-Disjunktion: dateText-Formen + Von/From (Cluster B15b)', () => {
+  test('compact-Wochenform, gepunktete Form und Saved:-Praefix setzen dateText; Von: setzt from', async () => {
+    const client = new OwaClient('d-velop.de');
+    const cardA = makeEl({ tagName: 'SPAN', innerText: 'Tue 6 Oct 2026 15:39\nInhalt A', innerHTML: '<p>A</p>' });
+    const cardB = makeEl({ tagName: 'SPAN', innerText: '6. Oktober 2026 11:22\nInhalt B', innerHTML: '<p>B</p>' });
+    const cardC = makeEl({ tagName: 'SPAN', innerText: 'Saved: 10:33\nInhalt C', innerHTML: '<p>C</p>' });
+    const cardD = makeEl({ tagName: 'SPAN', innerText: 'Von: alice@example.com\nInhalt D', innerHTML: '<p>D</p>' });
+    const stack = makeEl({ children: [cardA, cardB, cardC, cardD] });
+    const paneDom = makeEl({ attrs: { role: 'main' }, children: [stack] });
+    const readingPaneHandle = { $eval: async () => 'Thread', $$eval: async () => [], innerHTML: async () => '<p>Fallback</p>' };
+    const page = makeBasePage({ waitForSelector: async () => readingPaneHandle });
+
+    await withFakeDom(paneDom, async () => {
+      const res = await client._renderReadingPane(page);
+      assert.equal(res.conversation?.count, 4, 'alle 4 Karten zaehlen als Karten-Inhalt');
+      const msgs = res.conversation.messages;
+      const dateTexts = msgs.map((m) => m.dateText).filter(Boolean);
+      assert.ok(dateTexts.some((d) => d.startsWith('Tue 6 Oct 2026')), 'compact-Wochenform -> dateText');
+      assert.ok(dateTexts.some((d) => d.startsWith('6. Oktober 2026')), 'gepunktete Form -> dateText');
+      assert.ok(dateTexts.some((d) => /^Saved:/i.test(d)), 'Saved:-Praefix -> dateText');
+      assert.ok(msgs.some((m) => m.from && /^Von:/i.test(m.from)), 'Von:-Zeile -> from');
+    });
+  });
 });
