@@ -134,8 +134,14 @@ function makeLocatorRouter(router) {
     behaves.push(beh);
     const loc = {
       async waitFor() { if (beh.waitForFail) throw new Error('locator timeout'); },
-      async click() { beh.clicks = (beh.clicks || 0) + 1; if (beh.clickFail) throw new Error('locator click timeout'); },
-      async dblclick() { beh.dblclicks = (beh.dblclicks || 0) + 1; if (beh.dblclickFail) throw new Error('locator dblclick timeout'); }
+      async click() { beh.clicks = (beh.clicks || 0) + 1; if (beh.clickFail) throw new Error('locator click timeout'); if (typeof beh.on === 'function') beh.on(); },
+      async dblclick() { beh.dblclicks = (beh.dblclicks || 0) + 1; if (beh.dblclickFail) throw new Error('locator dblclick timeout'); },
+      // Playwright-Semantik: Element beim Aufruf auflösen; Default null wie
+      // das fruehere Werfen-ins-Catch (labelText null -> nicht parsebar).
+      async getAttribute(name) {
+        if (typeof beh.onGetAttribute === 'function') return beh.onGetAttribute(name);
+        return name === 'aria-label' && beh.ariaLabel !== undefined ? beh.ariaLabel : null;
+      }
     };
     const chain = { first: () => loc, filter: () => chain };
     return chain;
@@ -178,11 +184,13 @@ function stubGetPage(page) {
   browserManager.getPage = () => page;
 }
 
-// Date.now-Vorspuler fuer echte Zeitfenster in der Navigate-Pruefschleife
-function withFastClock(fn) {
+// Date.now-Vorspuler fuer echte Zeitfenster in der Navigate-Pruefschleife.
+// msPerCall steuert, wie hart das 40s-Budget der Navigate-Schleife belastet
+// wird (Klickpfad-Tests brauchen 500/2000 statt 1000 fuer saubere Weichen).
+function withFastClock(fn, msPerCall = 1000) {
   const realNow = Date.now;
   let t = realNow();
-  Date.now = () => (t += 1000);
+  Date.now = () => (t += msPerCall);
   const result = (async () => fn())();
   return result.finally(() => { Date.now = realNow; });
 }
@@ -276,6 +284,232 @@ describe('navigateCalendarToWeekContaining', () => {
       );
       assert.equal(page.gotos.length, 1, 'nur der initiale Goto (Url ok), kein Recovery-Goto');
     });
+  });
+});
+
+// ===========================================================================
+// Cluster B4: Klickpfad-Verzweigungen von navigateCalendarToWeekContaining
+// (falsy URL-Ketten, MAX_CLICKS, overshoot/unverified/reached-Guards,
+// viewNotReady-Re-Guard, afterClick-Poll-Erschoepfung). Live-DOM ueber
+// liveDoc(state): Header-Text und Blanking sind vom Klickpfad veränderbar.
+// ===========================================================================
+describe('navigateCalendarToWeekContaining: Klickpfad-Verzweigungen (B4)', () => {
+  const MONTHS_EN = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  // Kompaktes Wochen-Header-Format wie in week-navigation.test.mjs belegt
+  // ('21–27 September, 2026, Jump to ...'); monatsuebergreifend ausgeschrieben.
+  function weekHeader(startIso) {
+    const s = new Date(startIso + 'T00:00:00');
+    const e = new Date(s.getTime() + 6 * 86400000);
+    const range = s.getMonth() === e.getMonth()
+      ? `${s.getDate()}\u2013${e.getDate()} ${MONTHS_EN[e.getMonth()]}, ${e.getFullYear()}`
+      : `${s.getDate()} ${MONTHS_EN[s.getMonth()]} \u2013 ${e.getDate()} ${MONTHS_EN[e.getMonth()]}, ${e.getFullYear()}`;
+    return `${range}, Jump to a specific date or date range.`;
+  }
+  // Live-Dokument: liest state bei JEDEM querySelectorAll/querySelector —
+  // der Klickpfad kann Header-Text tauschen oder das DOM "blanken".
+  function liveDoc(state) {
+    const nodes = () => (state.blank ? [] : weekNodes(state.headerText));
+    return {
+      querySelectorAll: (sel) => docOf(nodes()).querySelectorAll(sel),
+      querySelector: (sel) => docOf(nodes()).querySelector(sel),
+      get body() { return { innerText: state.blank ? '' : state.headerText }; }
+    };
+  }
+  const NEXT_WEEK_SEL = /aria-label\*="Nächste Woche"/i;
+  const CAL_URL = 'https://outlook.office.com/calendar/view/week';
+
+  test('falsy page.url() ueber beide Goto-Pfade -> Throw nennt "unbekannt"', async () => {
+    await withFastClock(async () => {
+      const page = makePage({ url: '' });
+      const client = new OwaClient('test-realm.invalid');
+      await assert.rejects(
+        () => client.navigateCalendarToWeekContaining(page, '2026-09-30'),
+        (e) => {
+          assert.match(e.message, /Kalender-Tab konnte nicht erreicht werden/);
+          assert.match(e.message, /URL: unbekannt/);
+          return true;
+        }
+      );
+      assert.equal(page.gotos.length, 2, 'optimizedUrl + provenUrl — genau zwei Versuche');
+    });
+  });
+
+  test('Header gar nicht lesbar -> Abbruch bei fehlendem startDate, Throw nennt "unbekannt"', async () => {
+    await withDoc({ document: docOf([]), window: WIN_FAKE }, async () => {
+      const page = makePage();
+      const client = new OwaClient('test-realm.invalid');
+      await assert.rejects(
+        () => client.navigateCalendarToWeekContaining(page, '2026-09-30'),
+        (e) => {
+          assert.match(e.message, /Zielwoche 2026-09-28 konnte nicht erreicht werden/);
+          assert.match(e.message, /unbekannt nach 0 Klicks/);
+          return true;
+        }
+      );
+    });
+  });
+
+  test('vier Klicks ohne Ziel -> MAX_CLICKS-Abbruch, Throw nennt "nach 4 Klicks"', async () => {
+    await withFastClock(async () => {
+      const state = { headerText: weekHeader('2026-09-21'), blank: false };
+      const weeks = ['2026-09-21', '2026-09-28', '2026-10-05', '2026-10-12', '2026-10-19'];
+      let wi = 0;
+      let clickCount = 0;
+      const { locator } = makeLocatorRouter((sel) => {
+        if (NEXT_WEEK_SEL.test(sel)) {
+          return { on: () => { clickCount++; wi = Math.min(wi + 1, weeks.length - 1); state.headerText = weekHeader(weeks[wi]); } };
+        }
+        return {};
+      });
+      const page = makePage({ url: CAL_URL, locator });
+      const client = new OwaClient('test-realm.invalid');
+      await withDoc({ document: liveDoc(state), window: WIN_FAKE }, async () => {
+        await assert.rejects(
+          () => client.navigateCalendarToWeekContaining(page, '2026-12-16'),
+          (e) => {
+            assert.match(e.message, /Zielwoche 2026-12-14 konnte nicht erreicht werden/);
+            assert.match(e.message, /nach 4 Klicks/);
+            return true;
+          }
+        );
+      });
+      assert.equal(clickCount, 4, 'MAX_CLICKS=4 — genau vier Klicks (Header 09-21 -> 10-19)');
+    }, 500);
+  });
+
+  test('Klick bewegt in Gegenrichtung -> overshoot-Throw mit gerenderter Woche', async () => {
+    await withFastClock(async () => {
+      const state = { headerText: weekHeader('2026-09-21'), blank: false };
+      const { locator } = makeLocatorRouter((sel) => {
+        if (NEXT_WEEK_SEL.test(sel)) {
+          return { on: () => { state.headerText = weekHeader('2026-09-14'); } };
+        }
+        return {};
+      });
+      const page = makePage({ url: CAL_URL, locator });
+      const client = new OwaClient('test-realm.invalid');
+      await withDoc({ document: liveDoc(state), window: WIN_FAKE }, async () => {
+        await assert.rejects(
+          () => client.navigateCalendarToWeekContaining(page, '2026-09-30'),
+          (e) => {
+            assert.match(e.message, /überschossen die Zielwoche 2026-09-28/);
+            assert.match(e.message, /gerendert: 2026-09-14/);
+            return true;
+          }
+        );
+      });
+    }, 500);
+  });
+
+  test('Header bricht nach dem Erst-Read weg -> viewNotReady-Re-Guard, Budget-Abbruch', async () => {
+    await withFastClock(async () => {
+      const state = { headerText: weekHeader('2026-09-21'), blank: false };
+      let evalCount = 0;
+      const page = makePage({
+        url: CAL_URL,
+        evaluate: async (fn, ...args) => {
+          evalCount++;
+          if (evalCount >= 2) state.blank = true;
+          return fn(...args);
+        }
+      });
+      const client = new OwaClient('test-realm.invalid');
+      await withDoc({ document: liveDoc(state), window: WIN_FAKE }, async () => {
+        await assert.rejects(
+          () => client.navigateCalendarToWeekContaining(page, '2026-09-30'),
+          (e) => {
+            assert.match(e.message, /Zielwoche 2026-09-28 konnte nicht erreicht werden/);
+            assert.match(e.message, /unbekannt nach 0 Klicks/);
+            return true;
+          }
+        );
+      });
+      assert.ok(evalCount >= 2, 'Erst-Read datierbar, alle Folge-Lesen leer');
+    }, 2000);
+  });
+
+  test('Klick macht Header unlesbar -> afterClick-Poll erschoepft, unverified-Abbruch', async () => {
+    // Warp 900ms/Call: der Poll betritt die While-Schleife zweimal —
+    // Durchlauf 1 liegt 800ms unter der Deadline (deckt den
+    // waitForTimeout-Zweig), Durchlauf 2 reisst sie (deckt den Inner-Break).
+    await withFastClock(async () => {
+      const state = { headerText: weekHeader('2026-09-21'), blank: false };
+      const { locator } = makeLocatorRouter((sel) => {
+        if (NEXT_WEEK_SEL.test(sel)) {
+          return { on: () => { state.blank = true; } };
+        }
+        return {};
+      });
+      const page = makePage({ url: CAL_URL, locator });
+      const client = new OwaClient('test-realm.invalid');
+      await withDoc({ document: liveDoc(state), window: WIN_FAKE }, async () => {
+        await assert.rejects(
+          () => client.navigateCalendarToWeekContaining(page, '2026-09-30'),
+          (e) => {
+            assert.match(e.message, /Zielwoche 2026-09-28 konnte nicht erreicht werden/);
+            assert.match(e.message, /unbekannt nach 0 Klicks/);
+            return true;
+          }
+        );
+      });
+    }, 900);
+  });
+
+  test('Klick erreicht Zielwoche -> Final-Read-Return (Zweig targetReached)', async () => {
+    await withFastClock(async () => {
+      const state = { headerText: weekHeader('2026-09-21'), blank: false };
+      const { locator } = makeLocatorRouter((sel) => {
+        if (NEXT_WEEK_SEL.test(sel)) {
+          return { on: () => { state.headerText = weekHeader('2026-09-28'); } };
+        }
+        return {};
+      });
+      const page = makePage({ url: CAL_URL, locator });
+      const client = new OwaClient('test-realm.invalid');
+      let res;
+      await withDoc({ document: liveDoc(state), window: WIN_FAKE }, async () => {
+        res = await client.navigateCalendarToWeekContaining(page, '2026-09-30');
+      });
+      assert.equal(res.mondayIso, '2026-09-28');
+      assert.equal(res.rendered.startDate, '2026-09-28');
+      assert.equal(res.rendered.endDate, '2026-10-04');
+      // Der Zähler wird erst im Fortsetzungs-Zweig hochgezählt — 'reached'
+      // bricht vorher ueber targetReached ab; Ist-Semantik wie im Code.
+      assert.equal(res.clicks, 0);
+    }, 500);
+  });
+
+  test('fremdes Label-Wochen -> Konflikt-Guard: label-abgeleitete Woche ersetzt stale Header-Read', async () => {
+    await withFastClock(async () => {
+      const state = { headerText: weekHeader('2026-09-21'), blank: false };
+      let clickCount = 0;
+      let labelReads = 0;
+      // Label nennt 14–20 September: fremd zu Header-Stand 09-21 UND Ziel 09-28
+      // -> Konflikt-Guard; impliedCurrent 09-07 wird zum neuen Render-Stand.
+      // Im Folgedurchlauf ist dasselbe Label adjazent zu 09-07 -> Klick landet
+      // auf 09-28 (Zielwoche). Ohne den Guard waere das Label nur 1x gelesen
+      // worden (Sofort-Klick) — labelReads===2 beweist den Re-Guard-Durchlauf.
+      const { locator } = makeLocatorRouter((sel) => {
+        if (NEXT_WEEK_SEL.test(sel)) {
+          return {
+            ariaLabel: 'Go to next week 14\u201320 September, 2026',
+            on: () => { clickCount++; state.headerText = weekHeader('2026-09-28'); },
+            onGetAttribute: (name) => { if (name === 'aria-label') labelReads++; return 'Go to next week 14\u201320 September, 2026'; }
+          };
+        }
+        return {};
+      });
+      const page = makePage({ url: CAL_URL, locator });
+      const client = new OwaClient('test-realm.invalid');
+      let res;
+      await withDoc({ document: liveDoc(state), window: WIN_FAKE }, async () => {
+        res = await client.navigateCalendarToWeekContaining(page, '2026-09-30');
+      });
+      assert.equal(res.mondayIso, '2026-09-28');
+      assert.equal(res.rendered.startDate, '2026-09-28');
+      assert.equal(clickCount, 1, 'Konflikt-Durchlauf klickt nicht — genau ein Klick im Folgedurchlauf');
+      assert.equal(labelReads, 2, 'Label wurde in zwei Durchlaeufern gelesen (Konflikt + Adjazent)');
+    }, 500);
   });
 });
 
