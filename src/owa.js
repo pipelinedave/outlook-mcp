@@ -6940,7 +6940,7 @@ export class OwaClient {
       if (!captured.userId) {
         for (const req of captured.requests) {
           try {
-            const pd = typeof req.postData === 'function' ? await req.postData() : req.postData();
+            const pd = typeof req.postData === 'function' ? await req.postData() : req.postData;
             const m = /"userId"\s*:\s*"([^"]+)"/.exec(String(pd || ''));
             if (m) { captured.userId = m[1]; break; }
           } catch (e) { /* weiter mit dem nächsten Request */ }
