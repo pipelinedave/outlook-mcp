@@ -421,6 +421,56 @@ describe('Bug 2 — Zielwochen-Guard vor dem Klick', () => {
     assert.equal(r.state, WEEK_VIEW_STATES.notReady);
   });
 
+  test('Cluster A: ein null-Read von readWeek verwirft die letzte Lesung nicht (|| last)', async () => {
+    const clock = { t: 0, now: () => clock.t, sleep: async (ms) => { clock.t += ms; } };
+    let reads = 0;
+    const w = await waitForWeekViewReady({
+      readWeek: async () => { reads++; return reads <= 2 ? null : WRONG_WEEK; },
+      budgetMs: 5000, pollMs: 100, settleMs: 30000,
+      targetStart: TARGET, now: clock.now, sleep: clock.sleep
+    });
+    assert.equal(w.state, WEEK_VIEW_STATES.wrongWeek);
+    assert.equal(w.rendered.startDate, '2026-09-21', 'die dritte Lesung (falsche Woche) ist zurueckgemeldet');
+  });
+
+  test('Cluster A: ohne readEvents-Callback bleibt stillLoading false (Ruhe-Fenster laeuft)', async () => {
+    const clock = { t: 0, now: () => clock.t, sleep: async (ms) => { clock.t += ms; } };
+    const w = await waitForWeekViewReady({
+      readWeek: async () => UNRENDERED,
+      // readEvents bewusst NICHT uebergeben — Produktionspfad mit unsetter Probe
+      budgetMs: 5000, pollMs: 100, settleMs: 300,
+      targetStart: TARGET, now: clock.now, sleep: clock.sleep
+    });
+    assert.equal(w.settled, true);
+    assert.equal(w.loadingPolls, 0);
+    assert.ok(w.waitedMs >= 300, 'das Ruhe-Fenster wurde abgewartet');
+  });
+
+  test('Cluster A: readEvents liefert null -> zaehlt als "nicht am Laden" (|| {})', async () => {
+    const clock = { t: 0, now: () => clock.t, sleep: async (ms) => { clock.t += ms; } };
+    const w = await waitForWeekViewReady({
+      readWeek: async () => UNRENDERED,
+      readEvents: async () => null,
+      budgetMs: 5000, pollMs: 100, settleMs: 200,
+      targetStart: TARGET, now: clock.now, sleep: clock.sleep
+    });
+    assert.equal(w.settled, true);
+    assert.equal(w.loadingPolls, 0, 'null ist kein Spinner-Beweis');
+  });
+
+  test('Cluster A: settleMs 0 schliesst das Ruhe-Fenster im ersten ruhigen Poll', async () => {
+    const clock = { t: 0, now: () => clock.t, sleep: async (ms) => { clock.t += ms; } };
+    const w = await waitForWeekViewReady({
+      readWeek: async () => UNRENDERED,
+      readEvents: async () => ({ loading: false }),
+      budgetMs: 5000, pollMs: 100, settleMs: 0,
+      targetStart: TARGET, now: clock.now, sleep: clock.sleep
+    });
+    assert.equal(w.settled, true);
+    assert.equal(w.polls, 1, 'quietMs 0 >= settleMs 0 — der erste Ruhe-Poll beendet das Warten');
+    assert.equal(clock.t, 0, 'es wurde nicht einmal geschlafen');
+  });
+
   test('BUG 5: wird die Zielwoche nie gerendert, endet das Warten ausgerechnet', async () => {
     // Live-Runde 4: 13ms und Abbruch. Der ehrliche Abbruch braucht das Budget.
     const clock = { t: 0, now: () => clock.t, sleep: async (ms) => { clock.t += ms; } };

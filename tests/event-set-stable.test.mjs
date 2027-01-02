@@ -117,6 +117,27 @@ describe('waitForEventSetStable: Signatur-Stabilitaet (Unit, DI)', () => {
     assert.equal(noBudget.stable, false);
     assert.equal(noBudget.skipped, true);
   });
+
+  test('Cluster A: readEvents liefert null / labels unbrauchbar -> leeres Set ohne Crash (|| {} + Array-Guard)', async () => {
+    const clock = mkClock();
+    let calls = 0;
+    const res = await waitForEventSetStable({
+      readEvents: async () => {
+        calls++;
+        if (calls === 1) return null; // || {} Fallback: gar keine Antwort
+        return { labels: 'kein-Array', eventElementsFound: 'kaputt' }; // Array-Guard + Number-Guard
+      },
+      budgetMs: 5_000, pollMs: 500,
+      stableRounds: EVENT_SET_STABLE_ROUNDS,
+      sleep: async (ms) => clock.tick(ms), now: clock.now
+    });
+    // Beide Polls ergeben die leere Signatur '0|0|' — identisch, also stabil.
+    assert.equal(res.stable, true);
+    assert.equal(res.polls, 2);
+    assert.equal(res.labelsCount, 0, 'aus "kein-Array" wird ein leeres Label-Set');
+    assert.equal(res.eventElementsFound, 0, 'aus "kaputt" wird 0 Knoten');
+    assert.equal(res.exhausted, false);
+  });
 });
 
 // ---------------------------------------------------------------------------

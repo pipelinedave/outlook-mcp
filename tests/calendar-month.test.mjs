@@ -533,6 +533,158 @@ describe('navigateToMonthView: Button-Hydration, Klick-Verifikation, Budget', ()
   });
 });
 
+describe('Monats-Helfer: Fallback- und Abbruch-Zweige (Cluster A)', () => {
+  test('collectMonthLabelsSettled: Lesung ohne labels-Property zaehlt als leer (|| [] Fallback)', async () => {
+    const clock = { t: 0 };
+    const res = await collectMonthLabelsSettled(null, {
+      graceMs: 1200,
+      pollMs: 400,
+      sleep: (ms) => { clock.t += ms; },
+      now: () => clock.t,
+      collect: () => ({ truncationMarkers: [] }) // KEIN labels-Feld
+    });
+    assert.equal(res.labels, undefined, 'nichts erfunden — der Stand bleibt unveraendert');
+    assert.deepEqual(res.truncationMarkers, []);
+    assert.equal(res.settlePolls, 4, 'Grace-Budget abgepollt, nie stabil (leer stabilisiert nie)');
+  });
+
+  test('expandMonthOverflowMarkers: initialMarkers null wird als leeere Liste behandelt', async () => {
+    const res = await expandMonthOverflowMarkers(null, {
+      initialMarkers: null,
+      budgetMs: 10000,
+      now: () => 0,
+      sleep: () => {},
+      clickMarker: () => { throw new Error('darf nicht klicken'); },
+      collect: () => ({ labels: [], truncationMarkers: [] })
+    });
+    assert.equal(res.expanded, 0);
+    assert.equal(res.complete, true);
+    assert.deepEqual(res.remaining, []);
+  });
+
+  test('expandMonthOverflowMarkers: Budget 0 mit offenen Markern -> budgetHit, KEIN Klick', async () => {
+    const res = await expandMonthOverflowMarkers(null, {
+      initialMarkers: ['2 more events from Tuesday, December 1, 2026 in agenda view'],
+      budgetMs: 0,
+      now: () => 500,
+      sleep: () => {},
+      clickMarker: () => { throw new Error('bei budgetHit darf nicht mehr geklickt werden'); },
+      collect: () => ({ labels: [], truncationMarkers: [] })
+    });
+    assert.equal(res.budgetHit, true);
+    assert.equal(res.complete, false, 'budgetHit verbietet complete:true');
+    assert.equal(res.clicks, 0);
+    assert.deepEqual(res.remaining, ['2 more events from Tuesday, December 1, 2026 in agenda view']);
+  });
+
+  test('expandMonthOverflowMarkers: collect liefert null nach Klick -> Labels 0, keine neuen Marker', async () => {
+    const clicks = [];
+    const res = await expandMonthOverflowMarkers(null, {
+      initialMarkers: ['2 more events from Tuesday, December 1, 2026 in agenda view'],
+      budgetMs: 10000,
+      now: () => 0,
+      sleep: () => {},
+      clickMarker: (m) => { clicks.push(m); return true; },
+      collect: () => null // nach dem Klick ist nichts lesbar
+    });
+    assert.equal(res.expanded, 1);
+    assert.deepEqual(res.log, [{ marker: '2 more events from Tuesday, December 1, 2026 in agenda view', ok: true, labels: 0 }]);
+    assert.deepEqual(res.remaining, [], 'der aufgeklappte Marker ist gelesen');
+    assert.equal(res.complete, true);
+  });
+
+  test('expandMonthOverflowMarkers: Lesung ohne truncationMarkers-Property endet ohne Nachklicks', async () => {
+    const res = await expandMonthOverflowMarkers(null, {
+      initialMarkers: ['Marker A'],
+      budgetMs: 10000,
+      now: () => 0,
+      sleep: () => {},
+      clickMarker: () => true,
+      collect: () => ({ labels: ['A, 09:00 to 10:00, Tuesday, December 1, 2026, Busy'] }) // ohne truncationMarkers
+    });
+    assert.equal(res.expanded, 1);
+    assert.deepEqual(res.remaining, []);
+    assert.equal(res.log[0].labels, 1);
+  });
+
+  test('navigateToMonthView: displayed null -> month-header-unreadable mit displayed null', async () => {
+    const res = await navigateToMonthView(null, { year: 2027, month: 1 }, {
+      readMonth: async () => null,
+      clickMonth: () => { throw new Error('bei unreadable Header darf nicht geklickt werden'); },
+      sleep: () => {},
+      now: () => 0
+    });
+    assert.equal(res.verified, false);
+    assert.equal(res.status, 'month-header-unreadable');
+    assert.equal(res.displayed, null, 'kein erfundener Header');
+  });
+
+  test('navigateToMonthView: ungueltiges Zielmonat -> invalid-target ohne Klick', async () => {
+    let clicks = 0;
+    const res = await navigateToMonthView(null, { year: 2027, month: 13 }, {
+      readMonth: async () => ({ year: 2026, month: 12, startDate: '2026-12-01', endDate: '2026-12-31' }),
+      clickMonth: () => { clicks++; return true; },
+      sleep: () => {},
+      now: () => 0
+    });
+    assert.equal(res.verified, false);
+    assert.equal(res.status, 'invalid-target');
+    assert.equal(clicks, 0);
+  });
+
+  test('navigateToMonthView: Budget 0 -> Status budget, kein Zielerreicht-Claim', async () => {
+    const res = await navigateToMonthView(null, { year: 2027, month: 1 }, {
+      readMonth: async () => ({ year: 2026, month: 12, startDate: '2026-12-01', endDate: '2026-12-31' }),
+      clickMonth: () => { throw new Error('bei Budget 0 darf nicht geklickt werden'); },
+      sleep: () => {},
+      budgetMs: 0,
+      now: () => 100
+    });
+    assert.equal(res.verified, false);
+    assert.equal(res.status, 'budget');
+    assert.deepEqual(res.clicks, []);
+  });
+
+  test('navigateToMonthView: Header nach Klick unlesbar -> after-click-unreadable', async () => {
+    let reads = 0;
+    const res = await navigateToMonthView(null, { year: 2027, month: 1 }, {
+      readMonth: async () => {
+        reads++;
+        return reads === 1
+          ? { year: 2026, month: 12, startDate: '2026-12-01', endDate: '2026-12-31' }
+          : { text: null, startDate: null, endDate: null };
+      },
+      clickMonth: () => true,
+      sleep: () => {},
+      clickWaitMs: 0, // Poll-Fenster 0: nach dem Klick wird sofort aufgegeben
+      pollMs: 500,
+      now: () => 0
+    });
+    assert.equal(res.verified, false);
+    assert.equal(res.status, 'after-click-unreadable');
+    assert.deepEqual(res.clicks, ['next'], 'der Klick selbst ist protokolliert');
+  });
+
+  test('navigateToMonthView: maxClicks erschoepft -> max-clicks (ehrlich, nicht reached)', async () => {
+    let displayed = { year: 2026, month: 1, startDate: '2026-01-01', endDate: '2026-01-31' };
+    const res = await navigateToMonthView(null, { year: 2027, month: 12 }, {
+      readMonth: async () => ({ ...displayed }),
+      clickMonth: (dir) => {
+        displayed = dir === 'next'
+          ? { year: displayed.month === 12 ? displayed.year + 1 : displayed.year, month: displayed.month === 12 ? 1 : displayed.month + 1, startDate: 'x', endDate: 'y' }
+          : displayed;
+        return true;
+      },
+      sleep: () => {},
+      maxClicks: 2,
+      now: () => 0
+    });
+    assert.equal(res.verified, false);
+    assert.equal(res.status, 'max-clicks');
+    assert.deepEqual(res.clicks, ['next', 'next'], 'jeder Klick war ein verifizierter ±1-Schritt');
+  });
+});
+
 describe('Monatsansicht: OwaClient.listCalendarEvents({view:"month"})', () => {
   before(() => {
     browserManager.ensureContext = async () => ({ page: activePage, context: {} });

@@ -960,3 +960,46 @@ describe('Bug 3 — ehrlicher Abbruchgrund statt stillem Ende', () => {
     assert.equal(effectiveAbortReason({ navReason: 'none', eventWaitReason: null, eventElementsFound: 0 }), 'none');
   });
 });
+
+// ===========================================================================
+// Cluster A (2027-01-02): sleep-Callback- und Beobachter-Fallback-Zweige von
+// waitForCalendarEvents — die Produktions-Defaultpfade, die bisher nur mit
+// injizierter Uhr/funktionalem sleep gefahren wurden.
+// ===========================================================================
+describe('waitForCalendarEvents: sleep-Default und observe-Fallback (Cluster A)', () => {
+  test('ohne sleep-Callback wartet der Produktions-Default (setTimeout) ueber das Budget', async () => {
+    // KEIN sleep injiziert: der Default muss echt schlafen und darf das
+    // Budget nicht ueberziehen. settleMs huge -> das Ruhe-Fenster schliesst nie.
+    const started = Date.now();
+    const res = await waitForCalendarEvents({
+      observe: async () => ({ eventElementsFound: 0, loading: false }),
+      budgetMs: 80,
+      pollMs: 25,
+      settleMs: 100000,
+      targetStart: TARGET_WEEK_START
+      // now/sleep bewusst NICHT uebergeben — echte Uhr, echter Default-Sleep.
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(res.found, false);
+    assert.equal(res.outcome, 'budget-exhausted');
+    assert.ok(res.polls >= 2, `der Default-Sleep hat real gepollt (war ${res.polls})`);
+    assert.ok(elapsed >= 40 && elapsed < 1000, `echte Wartezeit im Budget-Rahmen (war ${elapsed}ms)`);
+  });
+
+  test('observe liefert null -> wird als leere Beobachtung gewertet (|| {})', async () => {
+    const clock = virtualClock();
+    const res = await waitForCalendarEvents({
+      observe: async () => null,
+      budgetMs: 100,
+      pollMs: 50,
+      settleMs: 0,
+      targetStart: TARGET_WEEK_START,
+      now: clock.now,
+      sleep: clock.sleep
+    });
+    assert.equal(res.polls, 1);
+    assert.equal(res.found, false);
+    assert.equal(res.abortReason, EVENT_WAIT_ABORT_REASONS.renderedEmpty,
+      'leere Beobachtung + settleMs 0 ist ein ehrlicher Leer-Beleg');
+  });
+});

@@ -95,6 +95,35 @@ describe('Nachrichtenliste und Entwurfs-Readback', () => {
     );
   });
 
+  test('Erst-Read ueberzieht das Deadline-Fenster -> Schleife bricht ehrlich ab (remaining <= 0)', async () => {
+    // attempt 0 verbraucht mehr Zeit als timeoutMs: die naechste Iteration
+    // darf NICHT nochmal pollern — remaining <= 0 bricht die Schleife.
+    const page = {
+      async waitForSelector() {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        throw new Error('slow first read');
+      },
+      locator() { return { async count() { return 0; } }; },
+      async waitForTimeout() {}
+    };
+    await assert.rejects(
+      () => waitForMessageList(page, { timeoutMs: 10, retries: 2, pollMs: 1 }),
+      (err) => /Nachrichtenliste .* nicht geladen/.test(err.message) && /slow first read/.test(err.message)
+    );
+  });
+
+  test('Zahlenfehler (count() rejection) wird als fehlender Beleg gewertet, nicht als Crash', async () => {
+    // Der .catch(() => null) Pfad: locator().count() wirft -> count null ->
+    // typeof count !== 'number' -> Readiness ohne Zahlenbeleg, aber ready.
+    const page = {
+      async waitForSelector() {},
+      locator() { return { count() { return Promise.reject(new Error('execution context destroyed')); } }; },
+      async waitForTimeout() {}
+    };
+    const result = await waitForMessageList(page, { timeoutMs: 1000, retries: 2, pollMs: 1 });
+    assert.deepEqual(result, { ready: true, attempts: 1, count: null });
+  });
+
   test('Draft-Header werden getrennt von Body/Signatur extrahiert', () => {
     const result = extractDraftFieldsFromText(
       'An: to@example.test\nCc: cc@example.test\nBetreff: Entwurf\n\nHallo!\n\n--\nSignatur'
