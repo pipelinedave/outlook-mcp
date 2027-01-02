@@ -849,3 +849,183 @@ describe('replyDraft — persistierter Empfaengerzweig ohne Empfaengerdaten', ()
     assert.equal(res.action, 'reply_all');
   });
 });
+
+// ===========================================================================
+// Cluster B (2027-01-02): Return-Kaskade der replyDraft-Alternativ-Zweige.
+// Jeder eckige Klammer-Zweig (||, Ternary, bedingter Spread) braucht EINE
+// execution mit jeweils andersartigem Fixture — sonst bleibt eine Seite
+// branchnacht. Fixture-Variationen: langer Body (>200), leerer Pane-Subject,
+// leere Zeilentexte (Preview leer), recipients null, reply_all, CC angefordert.
+// ===========================================================================
+const LONG_BODY = `Das ist ein bewusst langer Antwort-Text, der laenger als 200 Zeichen ist. `
+  + `Er wird nur hier_used, um den preview-Kurzschluss (body.substring(0, 200) + '...') `
+  + `in den Fehler-Returns und im Success-Return abzudecken. Ende.`;
+
+describe('replyDraft — Return-Kaskade: alternative Branch-Zweige (Cluster B)', () => {
+  const emptyRow = () => makeRow({ 'data-convid': 'cid-9' }, '');
+
+  test('Body-Nachweis false bei reply_all + d-velop-Signatur false + CC + langem Body', async () => {
+    // Deckt: action-Ternary (reply_all), subject/preview leer, preview-Triming,
+    // persistedBodyVerified:false (nicht null), signaturePresent:false (nicht
+    // null — d-velop-Template existiert), recipients present, ccRequested-Spread.
+    const source = {
+      from: ['Chef <chef@example.de>'], to: ['Ich <ich@example.de>'], cc: [],
+      rolesSeen: { from: true, to: true, cc: true }
+    };
+    const f = flowSetup({
+      realm: 'd-velop.de',
+      subject: '',
+      rows: [emptyRow()],
+      buttons: [makeButton({ 'aria-label': 'Allen antworten' }, 'Allen antworten')],
+      sourceRecipients: source,
+      cc: 'cc@example.de',
+      composeRecips: { to: [], cc: ['cc@example.de'] },
+      verifyResults: [
+        { verified: false, detail: 'Text weicht ab', text: 'Ohne Signatur', recipients: { to: ['chef@example.de'], cc: ['cc@example.de'] }, match: 'exact', diff: null },
+        { verified: false, detail: 'Text weicht ab (repoll)', text: 'Ohne Signatur', recipients: { to: ['chef@example.de'], cc: ['cc@example.de'] }, match: 'exact', diff: null }
+      ]
+    });
+    const res = await f.client.replyDraft({ email_id: 'cid-9', body: LONG_BODY, reply_all: true, cc: 'cc@example.de' });
+
+    assert.equal(res.success, false);
+    assert.equal(res.action, 'reply_all');
+    assert.equal(res.subject, undefined, 'leerer Pane-Subject -> undefined');
+    assert.equal(res.targetMailPreview, undefined, 'leere Zeilentexte -> undefined');
+    assert.equal(res.preview, LONG_BODY.slice(0, 200) + '...', 'langer Body wird getrimmt');
+    assert.equal(res.persistedBodyVerified, false, 'false bleibt false (nicht "unverified")');
+    assert.equal(res.signaturePresent, false, 'd-velop-Template -> false statt null');
+    assert.deepEqual(res.recipients, { to: ['chef@example.de'], cc: ['cc@example.de'] });
+    assert.equal(res.ccRequested, 'cc@example.de');
+    assert.equal(res.ccPersisted, false);
+  });
+
+  test('Reply-All ohne Empfaenger-Beleg: langer Body, recipients null, leerer Subject', async () => {
+    const source = {
+      from: ['Chef Karl <chef@example.de>'], to: ['David Hallmann <ich@example.de>'], cc: ['Zeuge <zeuge@example.de>'],
+      rolesSeen: { from: true, to: true, cc: true }
+    };
+    const f = flowSetup({
+      subject: '',
+      rows: [emptyRow()],
+      buttons: [makeButton({ 'aria-label': 'Allen antworten' }, 'Allen antworten')],
+      sourceRecipients: source,
+      ownMailbox: 'ich@example.de',
+      verifyResults: [{ verified: true, detail: 'ok', text: BODY, recipients: null, match: 'exact', diff: null }]
+    });
+    const res = await f.client.replyDraft({ email_id: 'cid-9', body: LONG_BODY, reply_all: true });
+
+    assert.equal(res.success, false);
+    assert.equal(res.replyAllRecipientsVerified, false);
+    assert.equal(res.subject, undefined);
+    assert.equal(res.targetMailPreview, undefined);
+    assert.equal(res.preview, LONG_BODY.slice(0, 200) + '...');
+    assert.equal(Object.hasOwn(res, 'recipients'), false, 'recipients null -> kein Feld');
+  });
+
+  test('Signatur fehlt (einfach) + CC + langer Body + leere Meta-Felder', async () => {
+    const f = flowSetup({
+      realm: 'd-velop.de',
+      subject: '',
+      rows: [emptyRow()],
+      cc: 'cc@example.de',
+      composeRecips: { to: [], cc: ['cc@example.de'] },
+      verifyResults: [
+        { verified: true, detail: 'ok', text: 'Ohne Signatur', recipients: { to: [], cc: ['cc@example.de'] }, match: 'exact', diff: null },
+        { verified: true, detail: 'ok', text: 'Immer noch ohne Signatur', recipients: { to: [], cc: ['cc@example.de'] }, match: 'exact', diff: null }
+      ]
+    });
+    const res = await f.client.replyDraft({ email_id: 'cid-9', body: LONG_BODY, cc: 'cc@example.de' });
+
+    assert.equal(res.success, false);
+    assert.equal(res.signaturePresent, false);
+    assert.equal(res.action, 'reply');
+    assert.equal(res.subject, undefined);
+    assert.equal(res.targetMailPreview, undefined);
+    assert.equal(res.preview, LONG_BODY.slice(0, 200) + '...');
+    assert.equal(res.ccRequested, 'cc@example.de', 'ccState-Spread im Signatur-Fehler-Return');
+    assert.equal(res.ccPersisted, true);
+  });
+
+  test('Signatur fehlt ohne persistierte Empfaenger -> recipients-Feld fehlt', async () => {
+    const f = flowSetup({
+      realm: 'd-velop.de',
+      verifyResults: [
+        { verified: true, detail: 'ok', text: 'Ohne Signatur', recipients: null, match: 'exact', diff: null },
+        { verified: true, detail: 'ok', text: 'Immer noch ohne Signatur', recipients: null, match: 'exact', diff: null }
+      ]
+    });
+    const res = await f.client.replyDraft({ email_id: 'cid-9', body: BODY });
+
+    assert.equal(res.success, false);
+    assert.equal(res.signaturePresent, false);
+    assert.equal(Object.hasOwn(res, 'recipients'), false);
+  });
+
+  test('Signatur fehlt bei verifiziertem Reply-All -> action reply_all', async () => {
+    const source = {
+      from: ['Chef <chef@example.de>'], to: ['Kollegin <kollegin@example.de>'], cc: ['Beobachter <beobachter@example.de>'],
+      rolesSeen: { from: true, to: true, cc: true }
+    };
+    const f = flowSetup({
+      realm: 'd-velop.de',
+      buttons: [makeButton({ 'aria-label': 'Allen antworten' }, 'Allen antworten')],
+      sourceRecipients: source,
+      ownMailbox: 'ich@example.de',
+      cc: 'cc@example.de',
+      composeRecips: { to: [], cc: ['cc@example.de'] },
+      verifyResults: [
+        { verified: true, detail: 'ok', text: 'Ohne Signatur', recipients: { to: ['chef@example.de', 'kollegin@example.de'], cc: ['beobachter@example.de', 'cc@example.de'] }, match: 'exact', diff: null },
+        { verified: true, detail: 'ok', text: 'Immer noch ohne Signatur', recipients: { to: ['chef@example.de', 'kollegin@example.de'], cc: ['beobachter@example.de', 'cc@example.de'] }, match: 'exact', diff: null }
+      ]
+    });
+    const res = await f.client.replyDraft({ email_id: 'cid-9', body: BODY, reply_all: true, cc: 'cc@example.de' });
+
+    assert.equal(res.success, false);
+    assert.equal(res.action, 'reply_all');
+    assert.equal(res.signaturePresent, false);
+    assert.equal(res.replyAllRecipientsVerified, undefined, 'Signatur-Return kommt vor dem Empfaenger-Check nicht mehr');
+  });
+
+  // NOTE: reply_all + angefordertes CC, das im Draft fehlt, ist UNERREICHBAR:
+  // buildReplyAllRecipientExpectation merged requestedCc in expected.cc (Zeile
+  // ~10302), daher scheitert ccVerified im Reply-All-Check IMMER zuerst — der
+  // CC-Fehlt-Return (~10764) erreicht reply_all nie. Der Return wird hier ueber
+  // den einfachen Reply mit langer Body + leeren Meta-Feldern abgedeckt
+  // (Gegenseite zu 'CC fehlt im Draft, Reparatur scheitert' mit kurzem Body).
+  test('CC fehlt im Draft bei einfachem Reply + langem Body + leeren Meta-Feldern', async () => {
+    const f = flowSetup({
+      subject: '',
+      rows: [emptyRow()],
+      cc: 'cc@example.de',
+      composeRecips: { to: [], cc: [] },
+      repairResult: { repaired: false, reason: 'CC-Feld nicht geoeffnet' },
+      verifyResults: [{
+        verified: true, detail: 'ok', text: BODY,
+        recipients: { to: ['chef@example.de'], cc: [] },
+        match: 'exact', diff: null
+      }]
+    });
+    const res = await f.client.replyDraft({ email_id: 'cid-9', body: LONG_BODY, cc: 'cc@example.de' });
+
+    assert.equal(res.success, false);
+    assert.equal(res.ccPersisted, false);
+    assert.equal(res.action, 'reply');
+    assert.equal(res.subject, undefined);
+    assert.equal(res.targetMailPreview, undefined);
+    assert.equal(res.preview, LONG_BODY.slice(0, 200) + '...');
+    assert.equal(res.ccMergedIntoCompose, false);
+    assert.equal(res.ccRequested, 'cc@example.de');
+  });
+
+  test('Success-Return mit leerem Realm, leerem Subject und langem Body', async () => {
+    const f = flowSetup({ subject: '' });
+    f.client.realm = ''; // Pfad OHNE Realm-Template: Signatur 'unverified'
+    const res = await f.client.replyDraft({ email_id: 'cid-9', body: LONG_BODY });
+
+    assert.equal(res.success, true);
+    assert.equal(res.subject, undefined);
+    assert.equal(res.preview, LONG_BODY.slice(0, 200) + '...');
+    assert.equal(res.signaturePresent, 'unverified');
+    assert.equal(res.signatureRealm, undefined, 'Realm leer -> undefined statt ""');
+  });
+});
