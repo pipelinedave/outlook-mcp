@@ -327,6 +327,95 @@ describe('OwaClient core: setRealm, getPage, detectActiveMailbox, checkStatus', 
     assert.deepEqual(res4.hints, []);
   });
 
+  test('detectActiveMailbox: Blankett-Zweige der evaluate-Hint-Ketten (5164/5169/5175/5176/5191/5202/5208/5212/5214)', async () => {
+    const client = new OwaClient('d-velop.de');
+
+    // Run A — mail-view-Callback: lbl-Kette via title (5164 edges 1),
+    // forEach-txt via innerText (5169 edge 2) und leer (5169 edge 3),
+    // Header mit leerem Text (5175 rechts + 5176 match||[] rechts).
+    const domA = makeEl({
+      children: [
+        makeEl({
+          attrs: { 'data-tid': 'account' },
+          children: [makeEl({ tagName: 'BUTTON', attrs: { title: 'titel-only' } })]
+        }),
+        makeEl({ attrs: { 'data-tid': 'accountName' }, innerText: 'carol@d-velop.de' }),
+        makeEl({ attrs: { 'data-account-name': '' } }),
+        makeEl({ attrs: { role: 'banner' }, innerText: '' })
+      ]
+    });
+    client.lastPage = makeBasePage();
+    await withFakeDom(domA, async () => {
+      const resA = await client.detectActiveMailbox();
+      assert.equal(resA.source, 'mail-view', 'title-only Account-Button + accountName-Text');
+      assert.ok(resA.hints.includes('titel-only'), 'lbl via title-Kette');
+      assert.ok(resA.hints.includes('carol@d-velop.de'), 'txt via innerText-Kette');
+    });
+
+    // Run B — leerer Account-Button (lbl-Kette komplett leer, 5164 edge 3),
+    // 2. evaluate wirft (5208 catch), title wirft (5214 catch) -> unknown.
+    const domB = makeEl({
+      children: [
+        makeEl({
+          attrs: { 'data-tid': 'account' },
+          children: [makeEl({ tagName: 'BUTTON' })]
+        })
+      ]
+    });
+    let evalCallsB = 0;
+    client.lastPage = {
+      evaluate: async (fn) => {
+        evalCallsB++;
+        if (evalCallsB === 1) return fn();
+        throw new Error('calendar-header unavailable');
+      },
+      title: async () => { throw new Error('title unavailable'); }
+    };
+    await withFakeDom(domB, async () => {
+      const resB = await client.detectActiveMailbox();
+      assert.equal(resB.source, 'unknown', 'alle drei Quellen leer/werfend -> unknown');
+      assert.deepEqual(resB.hints, []);
+      assert.equal(evalCallsB, 2, 'mail-view lief, calendar-header wurde versucht');
+    });
+
+    // Run C — calendar-header-Callback: [data-tid="account"]-Div ohne Labels
+    // (5191-Kette komplett leer) + Banner-Span mit title (aria->title edge),
+    // Banner-Text leer (5202 beide rechts). 1. evaluate wirft (mail-view aus).
+    const domC = makeEl({
+      children: [
+        makeEl({ attrs: { 'data-tid': 'account' } }),
+        makeEl({
+          attrs: { role: 'banner' },
+          innerText: '',
+          children: [makeEl({ tagName: 'SPAN', attrs: { title: 'x@y.de' } })]
+        })
+      ]
+    });
+    let evalCallsC = 0;
+    client.lastPage = {
+      evaluate: async (fn) => {
+        evalCallsC++;
+        if (evalCallsC === 1) throw new Error('mail-view unavailable');
+        return fn();
+      },
+      title: async () => 'Outlook'
+    };
+    await withFakeDom(domC, async () => {
+      const resC = await client.detectActiveMailbox();
+      assert.equal(resC.source, 'calendar-header', 'calHints ueber title-Span');
+      assert.deepEqual(resC.hints, ['x@y.de'], 'leeres Label wird nicht gepusht');
+    });
+
+    // Run D — tab-title: title leer (5212 title||'' rechts + match||[] rechts).
+    client.lastPage = {
+      evaluate: async () => [],
+      title: async () => ''
+    };
+    const resD = await client.detectActiveMailbox();
+    assert.equal(resD.source, 'unknown', 'leerer Titel -> keine E-Mail-Hints');
+    assert.deepEqual(resD.hints, []);
+  });
+
   test('checkStatus handles login redirect, matched realm, mismatched realm, unknown, calendar, loading, and errors', async () => {
     const client = new OwaClient('d-velop.de');
 
