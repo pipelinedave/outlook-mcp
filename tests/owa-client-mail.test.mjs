@@ -581,6 +581,43 @@ describe('OwaClient search, list, folder, bulk, readEmailByConvId', () => {
     assert.match(r4.note, /NOT FOUND/);
   });
 
+  test('searchWithFallback: leerer Query + sentitems-Ordner/to-Steuerverzweige (Cluster B10)', async () => {
+    const client = new OwaClient('d-velop.de');
+
+    // Cluster B10 (2027-01-02): Records 8447 (query-Trim-Rechtsaste), 8462
+    // (to||emailInQuery||undefined-Dritter-Operand), 8463 (Query-Filter-Ternary
+    // innere Wahr-Seite), 8469/8477 (query-Rueckgabe-Rechtsaste).
+    // Leerer Query -> searchEmails wird übersprungen; folder sentitems ohne
+    // to/email -> enumerateSent-Bridge to=undefined.
+    let searchCalls = 0;
+    client.searchEmails = async () => { searchCalls++; return { query: '', count: 0, results: [] }; };
+    let lastEnumerateArgs = null;
+    client.enumerateSent = async (opts) => { lastEnumerateArgs = opts; return { folder: 'sentitems', count: 2, results: [{ id: 'a' }, { id: 'b' }] }; };
+    const r1 = await client.searchWithFallback('', { folder: 'sentitems' });
+    assert.equal(searchCalls, 0, 'leerer Query durchsucht die OWA-Suche nicht (8449-Falsch)');
+    assert.equal(r1.count, 2);
+    assert.equal(r1.strategy, 'sentitems-enumeration');
+    assert.equal(r1.query, undefined, 'leerer Query ohne to -> query bleibt undefined (8469-Rechtsaste)');
+    assert.equal(lastEnumerateArgs.to, undefined, 'weder to noch E-Mail -> to=undefined (8462-Dritter-Operand)');
+    assert.equal(lastEnumerateArgs.query, undefined, 'leerer Query -> kein Query-Filter (8463)');
+
+    // Leerer Query + to, Enumeration leer -> NOT FOUND mit to als Query-Rueckgabe.
+    client.enumerateSent = async () => ({ folder: 'sentitems', count: 0, results: [] });
+    const r2 = await client.searchWithFallback('', { folder: 'sentitems', to: 'bob@example.com' });
+    assert.equal(r2.count, 0);
+    assert.equal(r2.query, 'bob@example.com', 'to vertritt den leeren Query in der Rueckgabe (8477-Rechtsaste)');
+    assert.match(r2.note, /NOT FOUND/);
+
+    // E-Mail im Query + zusaetzliches to -> enumerateSent to=to, query=trimmedQuery.
+    client.searchEmails = async () => ({ query: 'alice@example.com', count: 0, results: [] });
+    let args2 = null;
+    client.enumerateSent = async (opts) => { args2 = opts; return { folder: 'sentitems', count: 0, results: [] }; };
+    const r3 = await client.searchWithFallback('alice@example.com', { to: 'bob@example.com' });
+    assert.equal(r3.strategy, 'sentitems-enumeration');
+    assert.equal(args2.to, 'bob@example.com', 'to wins vor emailInQuery (8462-Linksaste)');
+    assert.equal(args2.query, 'alice@example.com', 'Query bleibt Filter, wenn to gesetzt (8463-Inner-Wahr-Seite)');
+  });
+
   test('listRecent, listFolders, navigateFolder, bulkList, and readEmailByConvId', async () => {
     const client = new OwaClient('d-velop.de');
     const dom = makeEl({
