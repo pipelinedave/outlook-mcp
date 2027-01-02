@@ -506,3 +506,262 @@ describe('OwaClient createDraft: CC-Befuellung & persistierter Nachweis', () => 
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// Cluster B7 (2027-01-02): createDraft — Signatur-Re-Poll, CC-Heilung und
+// Persistenz-Meta-Zweige (Records 5562, 5578-5589, 5599, 5606-5608, 5625-5627,
+// 5634, 5644-5647, 5666, 5669, 5676, 5687, 5696). Die bestehenden Tests
+// decken Happy-Path + ccPersisted-false-ohne-Reparatur; hier die Uebrigen.
+// ---------------------------------------------------------------------------
+describe('OwaClient createDraft: Signatur-Re-Poll, CC-Heilung und Persistenz-Meta (Cluster B7)', () => {
+  test('editor vor dem Speichern gefunden -> Fokus wird gesetzt (editorBeforeSave-Weg)', async () => {
+    await withFakeDom(async () => {
+      const editor = makeEditorEl({ attrs: REAL_EDITOR_ATTRS, innerHTML: SIG_HTML, innerText: 'SIG' });
+      // Echtes ElementHandle.focus() liefert ein Promise — Production-Kette
+      // 5563 ist `focus().catch(...)`, der Fake muss das abbilden.
+      editor.focus = () => { editor._focused = (editor._focused || 0) + 1; return Promise.resolve(); };
+      const seenSels = [];
+      const page = makePage({
+        waitForSelector: async () => editor,
+        $: async (sel) => { seenSels.push(sel); return editor; }
+      });
+      const client = makeClient(page);
+      client._injectBodyText = async () => ({ method: 'cdp-insertText', editorText: 'Hallo\n\nSIG', match: 'exact' });
+      client.verifyPersistedDraftBody = async () => ({ verified: true, match: 'exact', text: 'Hallo', recipients: { to: [], cc: [] } });
+
+      const res = await client.createDraft({ to: 'to@example.de', subject: 'S', body: 'Hallo' });
+
+      assert.equal(res.success, true);
+      assert.ok(seenSels.length >= 1, 'EDITOR_SEL wurde vor dem Speichern abgefragt (5561)');
+      // Zwei Fokus-Aufrufe: caretPlaced-Evaluate (5513) + editorBeforeSave.focus (5563).
+      // Laeuft der editorBeforeSave-Zweig NICHT, waere es nur einer.
+      assert.equal(editor._focused, 2, 'Fokus vor dem Speichern gesetzt (5562-Wahr-Seite)');
+      assert.deepEqual(page.pressedKeys, ['Control+s']);
+    });
+  });
+
+  test('Signatur fehlt im persistierten Draft -> Re-Poll findet sie (signatureRepoll)', async () => {
+    await withFakeDom(async () => {
+      const editor = makeEditorEl({ attrs: REAL_EDITOR_ATTRS, innerHTML: SIG_HTML, innerText: 'SIG' });
+      const page = makePage({ waitForSelector: async () => editor });
+      const client = new OwaClient('adesso.de'); // echtes Template -> Pruefbasis
+      client.getPage = async () => page;
+      client._injectBodyText = async () => ({ method: 'cdp-insertText', editorText: 'Hallo\n\nSIG', match: 'exact' });
+      let calls = 0;
+      client.verifyPersistedDraftBody = async () => {
+        calls++;
+        return calls === 1
+          ? { verified: true, match: 'exact', diff: null, detail: 'ok', text: 'Hallo ohne Signaturzeile' }
+          : { verified: true, match: 'exact', diff: null, detail: 'ok', text: 'Hallo\n\nDavid Hallmann\nE david.hallmann@adesso.de\nwww.adesso.de' };
+      };
+
+      const res = await client.createDraft({ to: 'to@example.de', subject: 'S', body: 'Hallo' });
+
+      assert.equal(res.success, true);
+      assert.equal(res.signaturePresent, true, 'Re-Poll hat die Signatur nachgewiesen');
+      assert.equal(res.signatureRepoll, true, 'Repoll-Marker steht im Meta');
+      assert.equal(res.signatureRealm, 'adesso.de');
+      assert.equal(calls, 2, 'erster Read + genau ein Re-Poll');
+    });
+  });
+
+  test('Signatur bleibt nach Re-Poll fehlend -> signaturePresent:false, kein Repoll-Marker', async () => {
+    await withFakeDom(async () => {
+      const editor = makeEditorEl({ attrs: REAL_EDITOR_ATTRS, innerHTML: SIG_HTML, innerText: 'SIG' });
+      const page = makePage({ waitForSelector: async () => editor });
+      const client = new OwaClient('adesso.de');
+      client.getPage = async () => page;
+      client._injectBodyText = async () => ({ method: 'cdp-insertText', editorText: 'Hallo\n\nSIG', match: 'exact' });
+      let calls = 0;
+      client.verifyPersistedDraftBody = async () => {
+        calls++;
+        return { verified: true, match: 'exact', diff: null, detail: 'ok', text: 'Hallo ohne Signatur' };
+      };
+
+      const res = await client.createDraft({ to: 'to@example.de', subject: 'S', body: 'Hallo' });
+
+      assert.equal(res.success, true, 'Body ist verifiziert — die Signatur ist nur Meta-Bekundung');
+      assert.equal(res.signaturePresent, false);
+      assert.equal(res.signatureRepoll, undefined, 'ohne Erfolg wird NICHT repoll gemeldet (5588-Falsch-Seite)');
+      assert.equal(calls, 2);
+    });
+  });
+
+  test('Realm leer -> signatureRealm undefined (5589-Rechtsaste)', async () => {
+    await withFakeDom(async () => {
+      const editor = makeEditorEl({ attrs: REAL_EDITOR_ATTRS, innerHTML: SIG_HTML, innerText: 'SIG' });
+      const page = makePage({ waitForSelector: async () => editor });
+      const client = makeClient(page);
+      client.realm = ''; // falsy Realm -> loadSignatureTemplate null -> unverified
+      client._injectBodyText = async () => ({ method: 'cdp-insertText', editorText: 'Hallo\n\nSIG', match: 'exact' });
+      client.verifyPersistedDraftBody = async () => ({ verified: true, match: 'exact', text: 'Hallo', recipients: { to: [], cc: [] } });
+
+      const res = await client.createDraft({ to: 'to@example.de', subject: 'S', body: 'Hallo' });
+
+      assert.equal(res.success, true);
+      assert.equal(res.signaturePresent, 'unverified');
+      assert.equal(res.signatureRealm, undefined, 'leerer Realm wird nicht als Realm gemeldet');
+    });
+  });
+
+  test('CC angefordert, persistierte Empfänger fehlen -> Fallback + Reparatur schlägt fehl', async () => {
+    await withFakeDom(async () => {
+      const editor = makeEditorEl({ attrs: REAL_EDITOR_ATTRS, innerHTML: SIG_HTML, innerText: 'SIG' });
+      const page = makePage({ waitForSelector: async () => editor });
+      const client = makeClient(page);
+      client._injectBodyText = async () => ({ method: 'cdp-insertText', editorText: 'Hallo\n\nSIG', match: 'exact' });
+      client._populateComposeCc = async () => {};
+      client._extractRecipientsFromCompose = async () => ({ to: [], cc: [] });
+      client.verifyPersistedDraftBody = async () => ({ verified: true, match: 'exact', diff: null, detail: 'ok', text: 'Hallo' }); // OHNE recipients
+      client._repairDraftCc = async () => ({ repaired: false, reason: 'kein Cc-Feld im Draft gefunden' });
+
+      const res = await client.createDraft({ to: 'to@example.de', cc: 'cc@example.de', subject: 'S', body: 'Hallo' });
+
+      assert.equal(res.success, false);
+      assert.equal(res.ccPersisted, false);
+      assert.equal(res.ccRepaired, false);
+      assert.deepEqual(res.recipients, { to: [], cc: [] }, 'Fallback-Struktur statt undefined (5599-Rechtsaste)');
+      assert.equal(res.ccRepairReason, 'kein Cc-Feld im Draft gefunden');
+    });
+  });
+
+  test('Reparatur gelingt und Re-Read findet die CC-Chips -> success mit ccRepaired-Meta', async () => {
+    await withFakeDom(async () => {
+      const editor = makeEditorEl({ attrs: REAL_EDITOR_ATTRS, innerHTML: SIG_HTML, innerText: 'SIG' });
+      const page = makePage({ waitForSelector: async () => editor });
+      const client = makeClient(page);
+      client._injectBodyText = async () => ({ method: 'cdp-insertText', editorText: 'Hallo\n\nSIG', match: 'exact' });
+      client._populateComposeCc = async () => {};
+      client._extractRecipientsFromCompose = async () => ({ to: ['to@example.de'], cc: [] });
+      client.verifyPersistedDraftBody = async () => ({
+        verified: true, match: 'exact', diff: null, detail: 'ok', text: 'Hallo',
+        recipients: { to: ['to@example.de'], cc: [] }
+      });
+      client._repairDraftCc = async () => ({ repaired: true, reason: 'Chips neu gesetzt' });
+      client._readPersistedDraftRecipients = async () => ({ found: true, recipients: { to: ['to@example.de'], cc: ['cc@example.de'] } });
+
+      const res = await client.createDraft({ to: 'to@example.de', cc: 'cc@example.de', subject: 'S', body: 'Hallo' });
+
+      assert.equal(res.success, true);
+      assert.equal(res.ccPersisted, true);
+      assert.equal(res.ccLocation, 'cc');
+      assert.equal(res.ccRepaired, true);
+      assert.equal(res.ccRepairReason, 'Chips neu gesetzt');
+      assert.deepEqual(res.recipients.cc, ['cc@example.de'], 'Re-Read-Empfänger wins (5608-Wahr-Seite)');
+      assert.equal(res.ccMergedIntoCompose, false, 'Compose-Chips wurden nicht als persistiert nachgewiesen');
+    });
+  });
+
+  test('Reparatur meldet Erfolg, Re-Read findet aber nichts -> success:false mit ccRepaired:true', async () => {
+    await withFakeDom(async () => {
+      const editor = makeEditorEl({ attrs: REAL_EDITOR_ATTRS, innerHTML: SIG_HTML, innerText: 'SIG' });
+      const page = makePage({ waitForSelector: async () => editor });
+      const client = makeClient(page);
+      client._injectBodyText = async () => ({ method: 'cdp-insertText', editorText: 'Hallo\n\nSIG', match: 'exact' });
+      client._populateComposeCc = async () => {};
+      client._extractRecipientsFromCompose = async () => ({ to: ['to@example.de'], cc: [] });
+      client.verifyPersistedDraftBody = async () => ({
+        verified: true, match: 'exact', diff: null, detail: 'ok', text: 'Hallo',
+        recipients: { to: ['to@example.de'], cc: [] }
+      });
+      client._repairDraftCc = async () => ({ repaired: true, reason: 'Chips neu gesetzt' });
+      client._readPersistedDraftRecipients = async () => ({ found: false });
+
+      const res = await client.createDraft({ to: 'to@example.de', cc: 'cc@example.de', subject: 'S', body: 'Hallo' });
+
+      assert.equal(res.success, false, 'ohne belegte Chips bleibt es ehrlich negativ');
+      assert.equal(res.ccPersisted, false);
+      assert.equal(res.ccRepaired, true, 'der Reparaturversuch selbst ist dokumentiert');
+    });
+  });
+
+  test('CC landete unter "An" statt "Cc" -> ccNote im Meta und in der Warnung', async () => {
+    await withFakeDom(async () => {
+      const editor = makeEditorEl({ attrs: REAL_EDITOR_ATTRS, innerHTML: SIG_HTML, innerText: 'SIG' });
+      const page = makePage({ waitForSelector: async () => editor });
+      const client = makeClient(page);
+      client._injectBodyText = async () => ({ method: 'cdp-insertText', editorText: 'Hallo\n\nSIG', match: 'exact' });
+      client._populateComposeCc = async () => {};
+      client._extractRecipientsFromCompose = async () => ({ to: [], cc: [] });
+      client.verifyPersistedDraftBody = async () => ({
+        verified: true, match: 'exact', diff: null, detail: 'ok', text: 'Hallo',
+        recipients: { to: ['cc@example.de'], cc: [] }
+      });
+
+      const res = await client.createDraft({ to: 'to@example.de', cc: 'cc@example.de', subject: 'S', body: 'Hallo' });
+
+      assert.equal(res.success, false);
+      assert.equal(res.ccPersisted, false);
+      assert.equal(res.ccLocation, 'to', 'Zustellung unter "An" belegbar (5601-Wahr-Seite)');
+      assert.match(res.ccNote, /unter "An" statt "Cc"/);
+      assert.match(res.message, /unter "An" statt "Cc"/, 'ccNote steht auch in der Message (5676-Wahr-Seite)');
+    });
+  });
+
+  test('langer Text + fuzzy-Match -> Preview gekuerzt, bodySollIst und Abweichungs-Hinweis', async () => {
+    await withFakeDom(async () => {
+      const longBody = 'Z'.repeat(250);
+      const editor = makeEditorEl({ attrs: REAL_EDITOR_ATTRS, innerHTML: SIG_HTML, innerText: 'SIG' });
+      const page = makePage({ waitForSelector: async () => editor });
+      const client = makeClient(page);
+      client._injectBodyText = async () => ({ method: 'cdp-insertText', editorText: longBody + '\n\nSIG', match: 'fuzzy' });
+      client.verifyPersistedDraftBody = async () => ({
+        verified: true, match: 'fuzzy', diff: { expected: longBody, actual: longBody.slice(0, 100) }, detail: 'annaehernd', text: longBody.slice(0, 100)
+      });
+
+      const res = await client.createDraft({ to: 'to@example.de', subject: 'S', body: longBody });
+
+      assert.equal(res.success, true);
+      assert.equal(res.bodyMatch, 'fuzzy');
+      assert.deepEqual(res.bodySollIst, { expected: longBody, actual: longBody.slice(0, 100) }, 'Soll/Ist-Diff bei fuzzy (5634)');
+      assert.equal(res.preview, longBody.substring(0, 200) + '...', 'Preview auf 200 Zeichen gekuerzt (5687)');
+      assert.match(res.message, /mit Abweichungen —siehe bodySollIst|mit Abweichungen — siehe bodySollIst/, 'Abweichungs-Hinweis in der Erfolgs-Message (5696)');
+    });
+  });
+
+  test('langer Text + CC + nicht nachweisbar -> Preview gekuerzt, ccRequested:false-Meta', async () => {
+    await withFakeDom(async () => {
+      const longBody = 'Y'.repeat(250);
+      const editor = makeEditorEl({ attrs: REAL_EDITOR_ATTRS, innerHTML: SIG_HTML, innerText: 'SIG' });
+      const page = makePage({ waitForSelector: async () => editor });
+      const client = makeClient(page);
+      client._injectBodyText = async () => ({ method: 'cdp-insertText', editorText: longBody + '\n\nSIG', match: 'exact' });
+      client._populateComposeCc = async () => {};
+      client._extractRecipientsFromCompose = async () => ({ to: [], cc: [] });
+      client.verifyPersistedDraftBody = async () => ({ verified: false, detail: 'Text weicht ab.', diff: { expected: longBody, actual: '' } });
+
+      const res = await client.createDraft({ to: 'to@example.de', cc: 'cc@example.de', subject: 'S', body: longBody });
+
+      assert.equal(res.success, false);
+      assert.equal(res.persistedBodyVerified, false, 'verified:false ist != unverified (5646-Falsch-Seite)');
+      assert.equal(res.preview, longBody.substring(0, 200) + '...', 'Preview gekuerzt (5644)');
+      assert.equal(res.ccRequested, 'cc@example.de', 'CC-Auftrag bleibt im negativen Return sichtbar (5647)');
+      assert.equal(res.ccPersisted, false);
+    });
+  });
+
+  test('langer Text + CC nicht persistiert -> Preview im cc-negativen Return gekuerzt', async () => {
+    await withFakeDom(async () => {
+      const longBody = 'X'.repeat(250);
+      const editor = makeEditorEl({ attrs: REAL_EDITOR_ATTRS, innerHTML: SIG_HTML, innerText: 'SIG' });
+      const page = makePage({ waitForSelector: async () => editor });
+      const client = makeClient(page);
+      client._injectBodyText = async () => ({ method: 'cdp-insertText', editorText: longBody + '\n\nSIG', match: 'exact' });
+      client._populateComposeCc = async () => {};
+      client._extractRecipientsFromCompose = async () => ({ to: [], cc: [] });
+      client.verifyPersistedDraftBody = async () => ({
+        verified: true, match: 'exact', diff: null, detail: 'ok', text: longBody,
+        recipients: { to: ['to@example.de'], cc: [] }
+      });
+      client._repairDraftCc = async () => ({ repaired: false, reason: 'kein Cc-Feld' });
+
+      const res = await client.createDraft({ to: 'to@example.de', cc: 'cc@example.de', subject: 'S', body: longBody });
+
+      assert.equal(res.success, false);
+      assert.equal(res.persistedBodyVerified, true, 'Body OK — nur das CC fehlt');
+      assert.equal(res.preview, longBody.substring(0, 200) + '...', 'Preview auch hier gekuerzt (5666)');
+      assert.equal(res.ccPersisted, false);
+      assert.equal(res.ccMergedIntoCompose, false, 'ccMergeResult-Spread im negativen Return (5669)');
+    });
+  });
+});
