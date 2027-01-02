@@ -144,8 +144,26 @@ const buildCalendar = ({
   eventsAfterGoto = null,      // diese Event-Labels erscheinen erst nach dem 2. goto
   stalePrevClick = false,      // prev-Button-Klick aendert die View NICHT
   staleNextClick = false,      // next-Button-Klick aendert die View NICHT
-  compactNavLabels = false     // Nav-Labels im parsebaren Kompakt-Format
+  compactNavLabels = false,    // Nav-Labels im parsebaren Kompakt-Format
                                // ("21–27 September, 2026") statt Header-Form
+  // Cluster-B5-Knobs (alle optional; Default aendert das bisherige Verhalten NICHT):
+  nextClickJumps = null,       // Array: TAGE-Sprung (addDays) pro next-Klick
+                               // (Index = Anzahl der bisher 'next'-Klicks);
+                               // Element fehlt -> Default 7. [7,14] laesst
+                               // Klick 2 die Zielwoche ueberspringen, ohne
+                               // 'overshoot' auszulösen (Vorzeichen passt).
+  nextLabelWeek = null,        // ISO-Montag: der next-Button nennt FEST diese Woche
+                               // (Label-Konflikt-Szenario; unabhaengig von state.monday)
+  noHeaderAfterGoto = false,   // ab dem 2. goto fehlt der datierte Header
+                               // (Fernsprung ins Leere: weekAfter wird null)
+  headerLabelOverride = null,  // Override fuer das Datumsteil des Header-Labels
+                               // (z.B. Kurzwoche "28–29 September, 2026")
+  readableNavLabels = false    // locator.first().getAttribute funktioniert: der
+                               // Klickpfad liest die Nav-Button-ARIA-Labels und
+                               // laeuft ueber die Label-Verriegelung. Ohne Knob
+                               // wirft getAttribute (wie ein Label-loser
+                               // Chevron-Button) -> altes Verhalten: Klick +
+                               // Header-Verifikation, ohne Label-Pruefung.
 }) => {
   const state = { monday: displayedMonday, clicks: [], reloads: 0, gotos: [], headerGone: false, reads: 0 };
   // Events der ANGEZEIGTEN Woche — so wie im echten Kalender: navigiert man
@@ -164,16 +182,21 @@ const buildCalendar = ({
     // 'unreadable-after-click': der Header verschwindet nach dem ersten Klick
     // (nicht bewertbarer Klick). 'backwards-after-click': der Button laeuft in
     // die Gegenrichtung (uebersprungene Zielwoche).
-    if (headerHint && !state.headerGone && !chromeGone && headerReady) {
+    const headerSuppressed = noHeaderAfterGoto && state.gotos.length >= 2;
+    if (headerHint && !state.headerGone && !chromeGone && headerReady && !headerSuppressed) {
+      const headerDate = headerLabelOverride || weekLabel(state.monday);
       list.push(mkNode({
         tag: 'BUTTON', parent: banner,
-        attrs: { 'aria-label': `${weekLabel(state.monday)}, Jump to a specific date or date range.` }
+        attrs: { 'aria-label': `${headerDate}, Jump to a specific date or date range.` }
       }));
     }
     if (!noNavButtons && !chromeGone) {
       const navFmt = compactNavLabels ? navRangeLabel : weekLabel;
       list.push(mkNode({ tag: 'BUTTON', parent: banner, attrs: { role: 'button', 'aria-label': `Go to previous week ${navFmt(addDays(state.monday, -7))}` } }));
-      list.push(mkNode({ tag: 'BUTTON', parent: banner, attrs: { role: 'button', 'aria-label': `Go to next week ${navFmt(addDays(state.monday, 7))}` } }));
+      // nextLabelWeek: der next-Button wirbt FEST mit dieser Woche (Label-Konflikt),
+      // unabhaengig davon, wo die View gerade steht. Ohne Knob: altes Verhalten.
+      const nextLabelIso = nextLabelWeek ? weekLabel(nextLabelWeek) : navFmt(addDays(state.monday, 7));
+      list.push(mkNode({ tag: 'BUTTON', parent: banner, attrs: { role: 'button', 'aria-label': `Go to next week ${nextLabelIso}` } }));
     }
     for (const label of labelsFor()) list.push(mkNode({ tag: 'DIV', attrs: { role: 'button', 'aria-label': label } }));
     return list;
@@ -215,6 +238,11 @@ const buildCalendar = ({
       return {
         first() {
           return {
+            async getAttribute(name) {
+              if (!readableNavLabels) throw new Error('getAttribute not available');
+              const el = doc().querySelectorAll(selector)[0];
+              return el ? el.getAttribute(name) : null;
+            },
             async waitFor() {
               if (!doc().querySelectorAll(selector)[0]) throw new Error('not visible');
             },
@@ -224,8 +252,14 @@ const buildCalendar = ({
               const label = String(el.getAttribute('aria-label') || '');
               if (/Go to next week/i.test(label)) {
                 if (staleNextClick) { state.clicks.push('next-stale'); return; }
+                // nextClickJumps: Wochen-Sprung je next-Klick (Index = Anzahl der
+                // bisherigen 'next'-Klicks). Default (oder fehlendes Element): 7.
+                const nextIdx = state.clicks.filter((c) => c === 'next').length;
+                const jump = Array.isArray(nextClickJumps)
+                  ? (nextClickJumps[nextIdx] === undefined ? 7 : nextClickJumps[nextIdx])
+                  : 7;
                 if (miswired === 'unreadable-after-click') state.headerGone = true;
-                state.monday = addDays(state.monday, miswired === 'backwards-after-click' ? -7 : 7);
+                state.monday = addDays(state.monday, miswired === 'backwards-after-click' ? -7 : jump);
                 state.clicks.push('next');
               }
               else if (/Go to previous week/i.test(label)) {
@@ -684,6 +718,182 @@ describe('ECHTER PFAD: OwaClient.getFreeBusy — Ergebnis-Invarianten', () => {
       assert.equal(cal.state.reloads, 1, 'der Notweg (1x Reload der startdate-URL) wird versucht');
       assert.equal(res.diagnostics.abortReason, 'view-not-ready',
         'ehrlicher Abbruch nach verbrauchtem Wartebudget (war ' + (res.diagnostics && res.diagnostics.abortReason) + ')');
+    });
+  });
+
+  // =====================================================================
+  // Cluster B5 (2027-01-02): Eskalations- und Guard-Zweige der
+  // Wochenkorrektur-Schleife (src/owa.js ~6273–6620):
+  //   - 6354  Warten liefert Zustandfrisch-Bewertung (Continue)
+  //   - 6372/6375  Reload-Ereignis: leere URL + movedView (beide Seiten)
+  //   - 6394  Delta 0 bei nicht-enthaltener Zielwoche -> Break ohne Klick
+  //   - 6396  Klick-Limit nach ueberspringendem zweitem Klick
+  //   - 6414  Fernsprung ohne Header nach dem goto -> weekAfter null
+  //   - 6458  Label-Konflikt (fremde next-Woche) -> kein Klick
+  //   - 6507  hasEvents-Rechtsauswertung nach wirksamem Klick
+  //   - 6518  GUARD 1 mit abortReason 'none' -> 'week-mismatch'
+  // Unerreichbar (Beweis, vgl. Schlussverzeichnis im Branch-Report):
+  //   6352/6368-Rechts (waitForViewReady.rendered ist immer ein Objekt),
+  //   6424 (Burn-Ceiling ~34–36s < noetige ~39,5s; jede Eskalation ist
+  //   once-only und wiederholt sie abbricht), 6439 (weekConfirmedAfterClick
+  //   ist nach jedem 6505-Klick zwingend true: 'advanced' => startDate gesetzt),
+  //   6452/6474/6482-Rechts (r.week ist immer ein Objekt: collectCalendarCandidates
+  //   faengt seine Errors, readRenderedCalendarWeek wirft nie),
+  //   6525/6526-Rechts (jede Resolve-Pfad liefert startDate+endDate+text zusammen),
+  //   6541-Rechts (jeder Schleifen-Ende ohne startDate setzt vorher abortReason).
+  // =====================================================================
+  describe('Wochen-Schleife: Eskalations- und Guard-Zweige (Cluster B5)', () => {
+
+    test('Warten in der Schleife: Header erscheint erst in einem Schleifen-Poll -> Continue, kein Reload, kein Klick', async () => {
+      // Die Erst-Wartephase (waitForCalendarRendered) endet ueber die Event-
+      // Gnadenfrist, BEVOR der datierte Header da ist. Die Schleifen-Wartephase
+      // (waitForWeekViewReady) pollt dann NEU — erscheint der Header in einem
+      // dieser Polls, kommt exhausted:false zurueck -> Continue (6354) ->
+      // Zustand frisch bewertet -> Zielwoche -> Break OHNE Reload/Klick.
+      // headerAfterReads wird als enger Fenster-Shotgun (4..6) gefahren: die
+      // Read-Num am Schleifen-Einstieg haengt von Diagnose-/Poll-Zahl ab;
+      // jedes Fensterende bleibt behaviour-neutral (ok, 0 Reloads, 0 Klicks).
+      // Ab N=7 verbraucht die Schleifen-Wartephase ihr Settle-Fenster,
+      // BEVOR Read N erreicht ist -> Notfall-Reload -> erhohlung (Pfad, den
+      // der Test 'Reload bringt eine lesbare Woche' bereits belegt).
+      for (const n of [4, 5, 6]) {
+        const cal = buildCalendar({
+          displayedMonday: '2026-09-28',
+          noNavButtons: true,
+          headerAfterReads: n,
+          events: ['TeamSync, 10:00 to 11:00, Monday, September 28, 2026, Busy']
+        });
+        const res = await warpTime(1000, () => run(cal, '2026-09-28', '2026-10-04'));
+        assert.equal(res.status, 'ok', `N=${n}: ` + JSON.stringify(res.error || res.note).slice(0, 300));
+        assert.equal(cal.state.reloads, 0, `N=${n}: der Header kam beim Warten — kein Reload`);
+        assert.equal(cal.state.clicks.length, 0, `N=${n}: Zielwoche beim ersten lesbaren Read — kein Klick`);
+        assert.equal(res.weekVerified, true, `N=${n}: datierter Header der Zielwoche`);
+      }
+    });
+
+    test('Fernsprung ins Leere: nach dem goto kein Header -> weekAfter null, Reload-URL null, view-not-ready', async () => {
+      // View KW 37 (07.09.), Ziel KW 40 (28.09.): Delta +3 -> Fernsprung. Der
+      // goto unterdrueckt den Header (noHeaderAfterGoto) -> retry liest KEINEN
+      // datierten Header -> weekAfter wird ehrlich null (6414-Rechts). Der
+      // anschliessende Notfall-Reload laeuft auf eine leere URL (6372-Rechts).
+      // Am Ende: GUARD 2 'view-not-ready'. Beweis fuer die beiden Versuche ist
+      // der Harness-Zustand (2 gotos = Erstnavigation + Fernsprung, 1 Reload);
+      // die Diagnostik von GUARD 2 fuehrt navAttempts nicht (nur GUARD 1) —
+      // das ist Diagnose-Umfang, keine Verhaltensbehauptung dieses Tests.
+      const cal = buildCalendar({
+        displayedMonday: '2026-09-07',
+        noHeaderAfterGoto: true,
+        urlBlankOnReload: true
+      });
+      const res = await warpTime(500, () => run(cal, '2026-09-28', '2026-10-04'));
+      assert.equal(res.status, 'error');
+      assert.match(res.error, /Kalenderansicht nicht geladen/);
+      assert.equal(res.diagnostics.abortReason, 'view-not-ready');
+      assert.equal(cal.state.reloads, 1, 'der harte Reload der startdate-URL wird genau einmal versucht');
+      assert.equal(cal.state.gotos.length, 2, 'optimierte Navigation + EIN Fernsprung-goto');
+      assert.equal(cal.state.clicks.length, 0, 'die Ansicht war nie klickbereit — es wurde nicht geklickt');
+      assert.equal(res.renderedWeek.startDate, null, 'nach dem goto ist kein datierter Header mehr lesbar — ehrlich null');
+    });
+
+    test('Reload bringt eine lesbare Woche: movedView true + leere URL als null', async () => {
+      // Zustand 1 (kein Header, keine Buttons, keine Events) -> Wartebudget
+      // verbraucht -> EIN harter Reload. headerAfterReload macht den Header erst
+      // ab dem ersten Reload lesbar (reloadMovesTo: 21.09. — absichtlich FALSCH
+      // relativ zur Zielwoche 28.09.): das reload-Ereignis belegt damit movedView
+      // TRUE ( weekAfter !== weekBefore=null) bei gleichzeitig leer URL (null).
+      // Danach: Klickpfad ohne Buttons -> goto-Fallback -> 'no-week-button'.
+      const cal = buildCalendar({
+        displayedMonday: '2026-09-21',
+        noNavButtons: true,
+        headerAfterReload: true,
+        reloadMovesTo: '2026-09-21',
+        urlBlankOnReload: true
+      });
+      const res = await warpTime(500, () => run(cal, '2026-09-28', '2026-10-04'));
+      assert.equal(cal.state.reloads, 1, 'genau ein harter Reload der startdate-URL');
+      assert.equal(cal.state.clicks.length, 0, 'keine Klicks (keine Buttons im DOM)');
+      assert.equal(res.status, 'error');
+      assert.equal(res.diagnostics.abortReason, 'no-week-button',
+        'nach dem Reload reicht der Klickpfad ohne Buttons zum ehrlichen Abbruch');
+      const reload = (res.diagnostics.navAttempts || []).find((a) => a.kind === 'startdate-reload');
+      assert.ok(reload, 'das Reload-Ereignis ist protokolliert');
+      assert.equal(reload.url, null, 'die leere URL nach dem Reload wird ehrlich als null gemeldet');
+      assert.equal(reload.weekBefore, null, 'vor dem Reload war kein datierter Header lesbar');
+      assert.equal(reload.weekAfter, '2026-09-21', 'nach dem Reload ist die (falsche) Woche lesbar');
+      assert.equal(reload.movedView, true, 'die View hat sich tatsaechlich bewegt — das wird belegt, nicht behauptet');
+    });
+
+    test('Kurz gerenderte Woche (28.–29.09.) bei angefragtem Mittwoch: Delta 0 -> week-mismatch', async () => {
+      // Der Header deckt nur Montag/Dienstag ab ("28–29 September, 2026"),
+      // angefragt ist MITTWOCH (Range-Start 30.09., Montag der Zielwoche 28.09.):
+      // Die gerenderte Woche enthaelt den Ziel-Start NICHT (wrongWeek), das Delta
+      // zum Montag der Zielwoche ist aber 0 — die Schleife bricht ohne Klick ab
+      // (6394) und GUARD 1 meldet die Diskrepanz mit abortReason 'week-mismatch'
+      // (rechter Ast von `abortReason !== 'none' ? abortReason : 'week-mismatch'`,
+      // weil die Schleife nie einen Abbruchgrund gesetzt hat).
+      const cal = buildCalendar({
+        displayedMonday: '2026-09-28',
+        headerLabelOverride: '28–29 September, 2026'
+      });
+      const res = await warpTime(500, () => run(cal, '2026-09-30', '2026-10-04'));
+      assert.equal(res.status, 'error');
+      assert.match(res.error, /zeigt nicht die angefragte Woche/);
+      assert.equal(res.diagnostics.abortReason, 'week-mismatch',
+        'GUARD 1 benennt die Diskrepanz selbst (Schleifen-abortReason war "none")');
+      assert.deepEqual(cal.state.clicks, [], 'Delta 0 -> kein Klick, kein Blindprogramm');
+      assert.equal(res.renderedWeek.startDate, '2026-09-28');
+      assert.equal(res.renderedWeek.endDate, '2026-09-29');
+    });
+
+    test('Max-Clicks: der zweite Klick ueberspringt die Zielwoche -> max-clicks (und hasEvents rechts)', async () => {
+      // View KW 38 (14.09.), Ziel KW 40 (28.09.), Delta +2 -> zwei Klicks erlaubt.
+      // Klick 1 (+7 Tage) wirkt (advanced, 21.09.; Label nennt die adjazente
+      // Woche -> Freigabe). Klick 2 springt mit +14 Tagen auf 05.10. — das
+      // Vorzeichen passt zur Richtung, also bleibt die Klassifikation
+      // 'advanced' (kein overshoot): die Schleife klickt das Limit voll aus und
+      // meldet ehrlich 'max-clicks'. Ohne Events wird zusaetzlich die rechte
+      // Seite von `hasEvents || (await hasEventElements())` ausgewertet (6507).
+      const cal = buildCalendar({
+        displayedMonday: '2026-09-14',
+        nextClickJumps: [7, 14],
+        readableNavLabels: true
+      });
+      const res = await warpTime(500, () => run(cal, '2026-09-28', '2026-10-04'));
+      assert.deepEqual(cal.state.clicks, ['next', 'next'], 'genau zwei Klicks, dann Limit');
+      assert.equal(res.status, 'error');
+      assert.equal(res.diagnostics.abortReason, 'max-clicks',
+        'ehrliches Klick-Limit, keine Daten der falschen Woche');
+      assert.equal(res.renderedWeek.startDate, '2026-10-05',
+        'der uebersprungene Stand wird am Header verifiziert gemeldet');
+    });
+
+    test('Label-Konflikt: der next-Button nennt eine fremde Woche -> kein Klick, nach Fernsprung too-far', async () => {
+      // View KW 39 (21.09.), Ziel KW 40 (28.09.). Der next-Button wirbt FEST mit
+      // "14 September – 20 September, 2026" — weder Zielwoche noch erwartete
+      // Adjazente (28.09.) -> die Label-Verriegelung verweigert den Klick und
+      // leitet die aktuelle Woche aus dem Label ab (impliedCurrent 07.09. !=
+      // Header 21.09. -> labelHeaderConflict, 6458). Die Schleife uebernimmt die
+      // Label-Woche (07.09.) -> Delta +3 -> Fernsprung (bewegt nichts, die View
+      // bleibt 21.09.) -> Iteration 3: derselbe Konflikt -> Iteration 4:
+      // farJumpDone -> 'too-far'. Es wurde NIE geklickt. Das Label-Format ist
+      // die Header-Form ("14 September – 20 September, 2026") — parseWeekHeaderText
+      // kennt sie (EN-Tages-zuerst-Muster); readableNavLabels macht das
+      // aria-label ueber locator.getAttribute fuer den Klickpfad lesbar.
+      const cal = buildCalendar({
+        displayedMonday: '2026-09-21',
+        nextLabelWeek: '2026-09-14',
+        readableNavLabels: true
+      });
+      const res = await warpTime(500, () => run(cal, '2026-09-28', '2026-10-04'));
+      assert.deepEqual(cal.state.clicks, [], 'der Label-Konflikt verbietet den Klick');
+      assert.equal(res.status, 'error');
+      assert.equal(res.diagnostics.abortReason, 'too-far',
+        'drei Wochen nach der Label-Korrektur entfernt und der Fernsprung hat nichts bewegt');
+      const jump = (res.diagnostics.navAttempts || []).find((a) => a.kind === 'startdate-far-jump');
+      assert.ok(jump, 'der Fernsprung-Versuch ist protokolliert');
+      assert.equal(jump.weekBefore, '2026-09-21');
+      assert.equal(jump.weekAfter, '2026-09-21', 'der Fernsprung hat die View nicht bewegt');
+      assert.equal(jump.movedView, false);
     });
   });
 });
