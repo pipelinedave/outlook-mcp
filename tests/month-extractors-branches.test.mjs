@@ -59,12 +59,13 @@ const selectorMatches = (el, sel) =>
 
 // attrs bestimmt, ob der Selektor matcht; getAttr ueberschreibt das Lesen
 // (null = Attribut zwischen Scan und Read verschwunden; throw = kaputer Knoten).
-const mkEl = ({ tag = 'DIV', attrs = {}, text = '', children = [], getAttr = null, click = null, textContentOverride = null }) => ({
+const mkEl = ({ tag = 'DIV', attrs = {}, text = '', children = [], getAttr = null, click = null, textContentOverride = null, matches = null }) => ({
   tagName: tag,
   attrs,
   children,
   innerText: text,
   get textContent() { return textContentOverride !== null ? textContentOverride : this.innerText; },
+  matches(sel) { return matches ? matches(sel) : false; },
   getAttribute(name) {
     if (getAttr) return getAttr(name);
     return this.attrs[name] !== undefined ? this.attrs[name] : null;
@@ -144,6 +145,30 @@ describe('Monats-Extraktoren: Blankett- und Konflikt-Zweige (Cluster B6)', () =>
     assert.equal(r.month, null);
     assert.equal(r.readError, 'dom-boom', 'der Scan-Fehler wird ehrlich gemeldet');
     assert.deepEqual(r.headerCandidates, []);
+  });
+
+  test('readRenderedMonthView: H1 mit Jahr wird ueber die Matches-Disjunktion als Header erkannt', async () => {
+    // Cluster B12c (2667): 'Dezember 2026' trifft weder das Header-Woerter-
+    // noch das Kalender-Muster; nur die dritte Disjunktion
+    // (el.matches('h1, h2, [role="heading"]') && \b\d{4}\b) macht den H1
+    // zum displayed-header.
+    const h1 = mkEl({ tag: 'H1', attrs: {}, text: 'Dezember 2026', matches: (sel) => /\bh1\b/.test(String(sel)) });
+    const r = await withDoc(mkDoc([h1]), () => readRenderedMonthView(mkPage()));
+    assert.equal(r.month, 12, 'Dezember (1-basiert wie Oktober=10 im B6-Test)');
+    assert.equal(r.year, 2026);
+    assert.equal(r.source, 'displayed-header');
+    assert.equal(r.startDate, '2026-12-01');
+    assert.equal(r.endDate, '2026-12-31');
+  });
+
+  test('readRenderedMonthView: throw ohne message faellt auf String(e) zurueck', async () => {
+    // Cluster B12c (2672-Rechtsast): der Melder nutzt
+    // String((e && e.message) || e) — wirft ein Object OHNE message, geht
+    // die ||-Rechtsaste auf String(e) = '[object Object]'.
+    const broken = mkEl({ tag: 'SPAN', attrs: { 'aria-label': 'x' }, getAttr: () => { throw {}; } });
+    const r = await withDoc(mkDoc([broken]), () => readRenderedMonthView(mkPage()));
+    assert.equal(r.month, null);
+    assert.equal(r.readError, '[object Object]', 'der fehlerhafte Wurf wird als String durchgereicht');
   });
 
   // -----------------------------------------------------------------------

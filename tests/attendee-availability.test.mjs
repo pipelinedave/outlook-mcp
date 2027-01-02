@@ -770,3 +770,89 @@ describe('captureScheduleToken (Batch 7d)', () => {
     assert.equal(res.source, 'refresh');
   });
 });
+
+// ===========================================================================
+// Cluster B12 (2027-01-02): captureScheduleToken — die Request-Handler-
+// und Nachlese-Zweige, die Batch 7d nicht trifft (gaps-7):
+//   - onReq (6911): 6913 (url() null -> ''), 6914 (Nicht-GraphQL-URL),
+//     6923 beide Seiten (userId nur erster Treffer), 6924 (Catch),
+//     6932 (realm-falsch -> neutrale Kalender-URL)
+//   - Nachlese (6940-6947): 6943-Rechtsasta (postData als String, nicht
+//     Function), 6946 (werfende postData im Nachlese-Durchlauf)
+//   - 6950: page.off wirft -> Catch
+//   - 6961: Token ohne exp -> _scheduleTokenExpMs 0
+//   - 6966: unique_name-Claim-Mitte und null-Rechtsasta der userId-Kaskade
+// ===========================================================================
+describe('captureScheduleToken (Cluster B12: onReq- und Nachlese-Zweige)', () => {
+  const GQL = 'https://outlook.office.com/outlookgatewayb2/graphql';
+  const makeJwt = (claims) =>
+    'eyJhbGciOiJIUzI1NiJ9.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.signatur';
+  const expJwt = () => makeJwt({ exp: Math.floor(Date.now() / 1000) + 3600, upn: 'ext-dhal@d-velop.de' });
+
+  test('onReq: Nicht-GraphQL ignoriert, url null/wirft, userId = erster Treffer; realm-falsch', async () => {
+    const jwt = expJwt();
+    const reqs = [
+      { url: () => 'https://example.com/other', headers: () => ({}), postData: () => '' },
+      { url: () => null, headers: () => ({}), postData: () => '' },
+      { url: () => { throw new Error('request weg'); } },
+      { url: () => GQL, headers: () => ({ authorization: 'Bearer ' + jwt }), postData: () => '' },
+      { url: () => GQL, headers: () => ({}), postData: () => '{"variables":{"userId":"user-first"}}' },
+      { url: () => GQL, headers: () => ({}), postData: () => '{"variables":{"userId":"user-second"}}' }
+    ];
+    const page = {
+      on: (ev, h) => { if (ev === 'request') reqs.forEach(h); },
+      off: () => {},
+      goto: async () => {},
+      waitForTimeout: async () => {}
+    };
+    const client = new OwaClient(''); // realm-falsch -> neutrale Kalender-URL (6932)
+    const res = await client.captureScheduleToken(page, { remaining: () => 60000 });
+    assert.equal(res.token, jwt);
+    assert.equal(res.userId, 'user-first', 'spatere userId-Treffer werden nicht mehr ignored, aber auch nicht ueberschrieben');
+    assert.equal(res.source, 'boot');
+  });
+
+  test('Nachlese: String-postData (kein Function), werfende postData, page.off wirft', async () => {
+    const jwt = expJwt();
+    const reqs = [
+      { url: () => GQL, headers: () => ({ authorization: 'Bearer ' + jwt }), postData: () => '' },
+      { url: () => GQL, headers: () => ({}), postData: () => { throw new Error('body weg'); } },
+      // postData als STRING-Property: im Request-Event wirft der Aufruf
+      // (6921 -> Catch 6924), in der Nachlese wird der Wert direkt gelesen.
+      { url: () => GQL, headers: () => ({}), postData: '{"variables":{"userId":"user-str"}}' }
+    ];
+    const page = {
+      on: (ev, h) => { if (ev === 'request') reqs.forEach(h); },
+      off: () => { throw new Error('off-boom'); }, // 6950-Catch
+      goto: async () => {},
+      waitForTimeout: async () => {}
+    };
+    const client = new OwaClient('d-velop.de');
+    const res = await client.captureScheduleToken(page, { remaining: () => 60000 });
+    assert.equal(res.token, jwt);
+    assert.equal(res.userId, 'user-str', 'userId kommt aus der String-postData in der Nachlese');
+  });
+
+  test('userId-Kaskade: unique_name-Claim; Token ohne exp und ohne Claims', async () => {
+    const runWith = async (jwt) => {
+      const page = {
+        on: (ev, h) => {
+          if (ev === 'request') h({ url: () => GQL, headers: () => ({ authorization: 'Bearer ' + jwt }), postData: () => '' });
+        },
+        off: () => {},
+        goto: async () => {},
+        waitForTimeout: async () => {}
+      };
+      const client = new OwaClient('d-velop.de');
+      const res = await client.captureScheduleToken(page, { remaining: () => 60000 });
+      return { client, res };
+    };
+    // Token OHNE exp: parseJwtExp -> null -> _scheduleTokenExpMs 0 (6961 rechts).
+    const r1 = await runWith(makeJwt({ unique_name: 'ext-other@d-velop.de' }));
+    assert.equal(r1.res.userId, 'ext-other@d-velop.de', 'unique_name-Claim (parseJwtIdentity)');
+    assert.equal(r1.client._scheduleTokenExpMs, 0, 'Token ohne exp -> Ablauf 0');
+    const r2 = await runWith(makeJwt({}));
+    assert.equal(r2.res.userId, null, 'ohne Claims bleibt die userId offen (null, wie das Cache-Feld)');
+    assert.equal(r2.client._scheduleUserId, null);
+  });
+});
