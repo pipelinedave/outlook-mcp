@@ -45,6 +45,12 @@ describe('parseConversationDateText', () => {
     assert.equal(parseConversationDateText('Hallo Herr Mlynarek'), null);
     assert.equal(parseConversationDateText(null), null);
   });
+
+  test('AM/12-AM und ungueltige Zeit bleiben beobachtbar', () => {
+    const now = new Date(2027, 0, 2);
+    assert.equal(parseConversationDateText('October 6, 2026 12:05 AM', now), '2026-10-06 00:05');
+    assert.equal(parseConversationDateText('6 Oct 2026 24:00', now), null);
+  });
 });
 
 describe('selectConversationTargetIndex', () => {

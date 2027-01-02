@@ -820,4 +820,32 @@ describe('replyDraft — persistierter Empfaengerzweig ohne Empfaengerdaten', ()
     assert.equal(res.persistedBodyVerified, true);
     assert.match(res.message, /Signatur des Realm 'd-velop\.de'/);
   });
+
+  test('persistierter Reply-All mit exakten To/Cc-Rollen ist erfolgreich', async () => {
+    const source = {
+      from: ['Chef <chef@example.de>'],
+      to: ['Kollegin <kollegin@example.de>'],
+      cc: ['Beobachter <beobachter@example.de>'],
+      rolesSeen: { from: true, to: true, cc: true }
+    };
+    const f = flowSetup({
+      buttons: [makeButton({ 'aria-label': 'Allen antworten' }, 'Allen antworten')],
+      sourceRecipients: source,
+      ownMailbox: 'ich@example.de',
+      verifyResults: [{
+        verified: true,
+        detail: 'ok',
+        text: BODY,
+        recipients: { to: ['chef@example.de', 'kollegin@example.de'], cc: ['beobachter@example.de'] },
+        match: 'exact',
+        diff: null
+      }]
+    });
+
+    const res = await f.client.replyDraft({ email_id: 'cid-9', body: BODY, reply_all: true });
+
+    assert.equal(res.success, true);
+    assert.equal(res.replyAllRecipientsVerified, true);
+    assert.equal(res.action, 'reply_all');
+  });
 });
